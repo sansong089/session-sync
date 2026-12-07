@@ -15,7 +15,7 @@ export const NS = uuid5('session-sync/identity/v1', NAMESPACE_DNS);
 
 // 原生 ID 为 uuid 形态的家族
 export const UUID_FAMILY = new Set([
-  'workbuddy-cn', 'workbuddy-intl', 'claude', 'codebuddy', 'pi', 'codex', 'dsh', 'cursor', 'kilo',
+  'workbuddy-cn', 'workbuddy-intl', 'claude', 'codebuddy', 'pi', 'codex', 'dsh', 'cursor', 'kilo', 'antigravity',
 ]);
 
 export function rootOf(session) {

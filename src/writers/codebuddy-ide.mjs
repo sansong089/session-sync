@@ -18,7 +18,6 @@ function codebuddyIdeDataRoot(ctx) {
 }
 import { ensureDir } from '../util.mjs';
 import { accountIdOf } from '../placement.mjs';
-import { sessionCoreFingerprints } from '../ir.mjs';
 import { readJsonFileSafe, writeJsonFilePretty, backupIfExists, backupPathFor, newNodeId } from './base.mjs';
 import { makeTitleSyncer } from './title-slots.mjs';
 import { readSidecarProvenance, writeSidecarProvenance } from '../provenance.mjs';
@@ -30,8 +29,6 @@ import {
   resolveCodebuddyWorkspaceKey,
   codebuddyAccountOf,
   codebuddyRootCoords,
-  readCopyAsIr,
-  workspaceIndexFor,
 } from '../readers/codebuddy-ide.mjs';
 import { fitTitleFor, TITLE_MAX } from '../titles.mjs';
 
@@ -287,23 +284,17 @@ function rewriteConversationCwd(conv, cwd) {
   }
 }
 
-// 目录搬迁：先备份会话目录（宿主扫描根之外），再 move，并同步新旧工作区索引
-function moveConversation(ctx, found, directory, targetId, opts = {}) {
-  // 目标根可换：跨账号切换时 destHistory 指向另一个账号目录，同根同 key 才算「没动」
-  const destHistory = opts.destHistory ?? found.history;
-  const key = resolveCodebuddyWorkspaceKey(ctx, destHistory, directory) ?? codebuddyWorkspaceKey(directory);
-  const samePlace = key === found.ws && path.resolve(destHistory) === path.resolve(found.history);
+// 目录搬迁：先备份会话目录（宿主扫描根之外），再 move，并同步新旧工作区索引。
+// 只给 import / relocate 用（落点变了要顺带把正文里的 Workspace Folder 改过来）。
+// **切账号不走这里**：挂载变化只搬坐标，一个字节都不许改会话历史正文 —— 见 mountConversation。
+function moveConversation(ctx, found, directory, targetId) {
+  const key = resolveCodebuddyWorkspaceKey(ctx, found.history, directory) ?? codebuddyWorkspaceKey(directory);
+  const samePlace = key === found.ws;
   if (samePlace) return { moved: false, history: found.history, ws: found.ws, conv: found.conv, backup: null, warning: null };
   const backup = backupConversation(ctx, found.conv);
-  const destDir = path.join(destHistory, key);
+  const destDir = path.join(found.history, key);
   ensureDir(destDir);
   const dest = path.join(destDir, String(targetId));
-  // copyOnly = --keep-source：在目标账号另建一份，源账号那份留着（宿主两处都会列出来）
-  if (opts.copyOnly) {
-    if (path.resolve(found.conv) !== path.resolve(dest)) fs.cpSync(found.conv, dest, { recursive: true });
-    const companionWarnings = copyCompanions(found.history, destHistory, key, targetId);
-    return { moved: true, history: destHistory, ws: key, conv: dest, backup, warning: `copied: ${found.conv} → ${dest}`, companionWarnings };
-  }
   try {
     fs.renameSync(found.conv, dest);
   } catch {
@@ -311,7 +302,83 @@ function moveConversation(ctx, found, directory, targetId, opts = {}) {
     fs.rmSync(found.conv, { recursive: true, force: true });
   }
   rewriteConversationCwd(dest, directory);
-  const oldIndexFile = path.join(found.history, found.ws, 'index.json');
+  const companionWarnings = moveCompanions(found.history, found.history, key, targetId);
+  const indexWarnings = reindexConversation(ctx, found.history, found.ws, destDir, targetId);
+  return { moved: true, history: found.history, ws: key, conv: dest, backup, warning: `relocated: ${found.conv} → ${dest}`, companionWarnings: [...companionWarnings, ...indexWarnings] };
+}
+
+/**
+ * 挂载搬迁（切账号唯一出口）：把会话目录从源账号坐标**搬到**目标账号坐标。
+ *
+ * 三条硬不变量，缺一条就不叫「换挂载」：
+ *   1. 只 move，绝不 copy —— 搬完源坐标必须不存在（搬完还剩一份就是造出第二份会话）；
+ *   2. 一个字节都不改会话历史正文 —— 不调 rewriteConversationCwd，不重写 messages/*.json；
+ *   3. 项目坐标（`<md5(cwd)>`）沿用**源副本那个键**，不按 cwd 重算 —— 重算会把同一条会话
+ *      挂到另一个项目目录下，那是「换项目」不是「换账号」。
+ * 只动两类宿主自管文件：工作区 `index.json`（登记/摘除条目）与四个平行目录的坐标。
+ */
+function mountConversation(ctx, src, destHistory, targetId) {
+  const destDir = path.join(destHistory, src.ws);
+  const dest = path.join(destDir, String(targetId));
+  if (path.resolve(src.conv) === path.resolve(dest)) {
+    return { moved: false, conv: dest, backup: null, warnings: [], error: null };
+  }
+  if (fs.existsSync(dest)) {
+    return { moved: false, conv: dest, backup: null, warnings: [], error: `target-occupied: 目标账号的 ${dest} 已存在同名会话目录，挂载会撞车；不复制、不覆盖、不删除任何一方` };
+  }
+  const backup = backupConversation(ctx, src.conv);
+  ensureDir(destDir);
+  const warnings = [];
+  const moved = movePathStrict(src.conv, dest);
+  if (!moved.ok) {
+    return { moved: false, conv: dest, backup, warnings, error: `mount-move-failed: ${moved.error}` };
+  }
+  if (moved.via === 'copy+remove') warnings.push(`mount-moved-via-copy: rename 失败（${moved.why}），已复制后删除源；源坐标已清空，仍只有一份`);
+  // 平行目录（check-point / file-tree / plan-task）同坐标一起搬，源侧同样必须清空
+  warnings.push(...moveCompanions(src.history, destHistory, src.ws, targetId));
+  // 工作区索引：源摘除、目标登记（目标账号没这个项目时按导入同一条路径补 index.json）
+  warnings.push(...reindexConversation(ctx, src.history, src.ws, destDir, targetId));
+  // 源侧零残留校验：还在就是「造出了第二份」，必须报失败而不是当成功
+  const leftovers = [src.conv, ...COMPANION_DIRS.map((n) => path.join(accountRootOf(src.history), n, src.ws, String(targetId)))].filter((p) => fs.existsSync(p));
+  if (leftovers.length) {
+    return { moved: false, conv: dest, backup, warnings, error: `source-residue: 源账号仍残留 ${leftovers.join(' / ')}（会出现两份会话），本次挂载判失败` };
+  }
+  return { moved: true, conv: dest, backup, warnings, error: null, warning: `mounted: ${src.conv} → ${dest}` };
+}
+
+/**
+ * 严格 move：rename 优先；失败退「复制 + 删源」，但**删源失败就整体回滚**
+ * （把刚复制出来的目标删掉）—— 宁可这条不切，也不能留下两份。
+ */
+function movePathStrict(from, to) {
+  try {
+    fs.renameSync(from, to);
+    return { ok: true, via: 'rename' };
+  } catch (err) {
+    const why = String(err?.message ?? err);
+    try {
+      fs.cpSync(from, to, { recursive: true });
+    } catch (e2) {
+      return { ok: false, error: `rename 失败（${why}）后复制也失败：${String(e2?.message ?? e2)}` };
+    }
+    try {
+      fs.rmSync(from, { recursive: true, force: true });
+    } catch (e3) {
+      try {
+        fs.rmSync(to, { recursive: true, force: true });
+      } catch {
+        /* 回滚也失败就只能如实报出来 */
+      }
+      return { ok: false, error: `rename 失败（${why}）后复制成功但删源失败（${String(e3?.message ?? e3)}），已回滚目标，未留下两份` };
+    }
+    return { ok: true, via: 'copy+remove', why };
+  }
+}
+
+/** 工作区索引同步：源 `index.json` 摘掉这条、目标 `index.json` 登记这条（不存在就按宿主形状建） */
+function reindexConversation(ctx, srcHistory, srcWs, destDir, targetId) {
+  const warnings = [];
+  const oldIndexFile = path.join(srcHistory, srcWs, 'index.json');
   const oldIndex = readJsonFileSafe(oldIndexFile, { conversations: [], current: '' }) ?? { conversations: [], current: '' };
   const entry = (oldIndex.conversations ?? []).find((c) => String(c.id) === String(targetId));
   oldIndex.conversations = (oldIndex.conversations ?? []).filter((c) => String(c.id) !== String(targetId));
@@ -324,8 +391,7 @@ function moveConversation(ctx, found, directory, targetId, opts = {}) {
   kept.push(entry ?? { id: String(targetId), type: 'craft', name: String(targetId), createdAt: new Date().toISOString(), lastMessageAt: new Date().toISOString() });
   backupIfExists(newIndexFile, ctx, 'codebuddy-ide');
   writeJsonFilePretty(newIndexFile, { ...newIndex, conversations: kept, current: String(targetId) });
-  const companionWarnings = moveCompanions(found.history, destHistory, key, targetId);
-  return { moved: true, history: destHistory, ws: key, conv: dest, backup, warning: `relocated: ${found.conv} → ${dest}`, companionWarnings };
+  return warnings;
 }
 
 // history 的上一级就是账号目录，那级邻居目录与 history 用同一个 <md5>/<convId> 坐标
@@ -342,30 +408,13 @@ function moveCompanions(srcHistory, destHistory, key, targetId) {
     if (!fs.existsSync(src)) continue;
     const dst = path.join(dstRoot, name, key, String(targetId));
     if (path.resolve(src) === path.resolve(dst)) continue;
-    ensureDir(path.dirname(dst));
-    try {
-      fs.renameSync(src, dst);
-    } catch {
-      fs.cpSync(src, dst, { recursive: true });
-      fs.rmSync(src, { recursive: true, force: true });
+    if (fs.existsSync(dst)) {
+      out.push(`companion-occupied: ${name} 目标坐标已存在同名目录，未搬也未删（避免覆盖目标账号已有的检查点/文件树）`);
+      continue;
     }
-    out.push(`companion-moved: ${name}`);
-  }
-  return out;
-}
-
-function copyCompanions(srcHistory, destHistory, key, targetId) {
-  const out = [];
-  const srcRoot = accountRootOf(srcHistory);
-  const dstRoot = accountRootOf(destHistory);
-  for (const name of COMPANION_DIRS) {
-    const src = path.join(srcRoot, name, key, String(targetId));
-    if (!fs.existsSync(src)) continue;
-    const dst = path.join(dstRoot, name, key, String(targetId));
-    if (path.resolve(src) === path.resolve(dst)) continue;
     ensureDir(path.dirname(dst));
-    fs.cpSync(src, dst, { recursive: true });
-    out.push(`companion-copied: ${name}`);
+    const r = movePathStrict(src, dst);
+    out.push(r.ok ? `companion-moved: ${name}` : `companion-move-failed: ${name}（${r.error}）`);
   }
   return out;
 }
@@ -421,66 +470,80 @@ function asFound(c) {
 }
 
 /**
- * 解析「这条会话从哪个账号搬到哪个账号、落到哪个项目」。
- * dry-run 与实际写入共用它，两边口径不会分叉；这一步一个字节都不写。
+ * 解析「这条会话从哪个账号挂到哪个账号」。dry-run 与实际写入共用它，两边口径不会分叉；这一步一个字节都不写。
+ *
+ * 语义（切账号 = 纯挂载变化）：
+ *   - 源副本与目标账号必须在**同一个 app（同一 IDE 层）**内。CodeBuddyIDE ↔ VSCode 是两个 app，
+ *     跨过去是 `import` 的活，这里一律拒绝（cross-app-refused），不猜、不派生。
+ *   - 项目坐标沿用源副本的 `<md5(cwd)>` 键，不按 cwd 重算、不改写正文里的 Workspace Folder ——
+ *     换项目不是换账号。
+ *   - 目标账号已有同 id 会话 = 撞车：拒绝，不复制、不覆盖、不删任何一方（target-occupied）。
  */
-function resolveSwitch(ctx, { targetId, account, ide = null, directory = null, keepSource = false, onlyImported = false, force = false } = {}) {
+function resolveSwitch(ctx, { targetId, account, ide = null, onlyImported = false } = {}) {
   const warnings = [];
   const uid = accountIdOf(account);
   if (!uid) return { error: `account-unusable: 目标账户里没有可用的 id（${JSON.stringify(account ?? null).slice(0, 80)}）；用 --account <uid>（uid 从 accounts 命令取）`, warnings };
   invalidateConversations(ctx);
+  const data = codebuddyIdeDataRoot(ctx);
   const copies = (codebuddyConversationMap(ctx).get(String(targetId)) ?? []).map(asFound);
   if (!copies.length) return { error: `conversation-not-found: ${targetId} 不在任何账号的 history 里`, action: 'not-found', warnings };
 
-  const dest = resolveAccountHistoryRoot(ctx, uid, { ide, sourceCopy: codebuddyPickBest(copies) });
+  const wantsDefault = String(uid).toLowerCase() === 'default';
+  const accountOfCopy = (c) => codebuddyAccountOf(c.dir) ?? 'default';
+  const inTarget = (c) => (wantsDefault ? codebuddyAccountOf(c.dir) === null : String(accountOfCopy(c)) === String(uid));
+  const ideOf = (c) => codebuddyRootCoords(c.dir, data)?.ide ?? null;
+
+  let sources = copies.filter((c) => !inTarget(c));
+  const targets = copies.filter(inTarget);
+  if (!sources.length) {
+    return { error: null, action: 'already', dest: null, warnings: [...warnings, 'already-in-target-account: 这条只存在于目标账号，没有要搬的东西'], public: { sourceAccount: uid, targetAccount: uid, projectCreated: false, workspaceKey: null } };
+  }
+  if (targets.length) {
+    return {
+      error: `target-occupied: 目标账号 ${uid} 里已经有同 id 会话（${targets.map((c) => c.conv).join(' / ')}）。切账号只搬挂载、不复制也不覆盖 —— 先决定保留哪一份，删掉另一份再切`,
+      warnings,
+    };
+  }
+
+  // 同 app 约束：--ide 只用来在「源副本跨了多个 IDE 层」时收窄，不允许把会话挂到另一个 IDE
+  if (ide) {
+    const hit = sources.filter((c) => ideOf(c) === ide);
+    if (!hit.length) {
+      return { error: `cross-app-refused: --ide ${ide} 与这条会话所在的 IDE 层（${[...new Set(sources.map(ideOf).filter(Boolean))].join(' / ') || '未知'}）不是同一个 app；跨 app 搬运是 import 的活`, warnings };
+    }
+    sources = hit;
+  }
+  const srcIdes = [...new Set(sources.map(ideOf).filter(Boolean))];
+  if (srcIdes.length > 1) {
+    return { error: `ide-ambiguous: 这条会话在多个 IDE 层都有副本（${srcIdes.join(' / ')}），用 --ide <${srcIdes.join('|')}> 点名要搬哪一层`, warnings };
+  }
+  const src = codebuddyPickBest(sources);
+  const srcIde = ideOf(src);
+  const dest = resolveAccountHistoryRoot(ctx, uid, { ide: srcIde, sourceCopy: src });
   if (!dest) return { error: 'target-root-unresolved: 拼不出目标账号的 history 根', warnings };
+  if (dest.ide && srcIde && dest.ide !== srcIde) {
+    return { error: `cross-app-refused: 目标账号的 history 落在 ${dest.ide} 层，与源副本的 ${srcIde} 不是同一个 app`, warnings };
+  }
   if (dest.warnPin) warnings.push(dest.warnPin);
   if (dest.derived) warnings.push(`target-root-derived: 本机没有该账号的 history 目录，按现有形态取 ${dest.dir}`);
 
-  const same = (c) => path.resolve(c.dir).toLowerCase() === path.resolve(dest.dir).toLowerCase();
-  const src = codebuddyPickBest(copies.filter((c) => !same(c)));
-  const dst = copies.filter(same).sort((a, b) => b.messageCount - a.messageCount)[0] ?? null;
-  const sourceAccount = src ? codebuddyAccountOf(src.dir) ?? 'default' : uid;
-  const public0 = { sourceAccount, targetAccount: uid };
-  if (!src) return { ...public0, error: null, identical: true, dst, dest, warnings: [...warnings, 'already-in-target-account: 这条只存在于目标账号，没有要搬的东西'], public: { ...public0, projectCreated: false, workspaceKey: null, copied: keepSource }, action: 'already' };
-
+  const sourceAccount = accountOfCopy(src);
   if (onlyImported && !readSidecarProvenance(src.convIndexFile)) {
-    return { ...public0, error: 'not-imported-row: 该副本没有 session-sync 标记，--only-imported 下不动宿主原生会话', warnings };
+    return { error: 'not-imported-row: 该副本没有 session-sync 标记，--only-imported 下不动宿主原生会话', warnings, public: { sourceAccount, targetAccount: uid } };
   }
   if (!readSidecarProvenance(src.convIndexFile)) warnings.push(`foreign-switch-authorized: 这条是宿主原生会话（无 session-sync 标记），按点名授权搬 ${sourceAccount} → ${uid}`);
 
-  const wsIndex = workspaceIndexFor(ctx);
-  const cwd = String(directory || readCopyAsIr(ctx, src, wsIndex).cwd || '').trim();
-  if (!cwd) {
-    return { ...public0, error: `cwd-required: 这条副本恢复不出项目目录（history/${src.ws} 是 md5，正文里也没有 Workspace Folder），用 --cwd <目录> 指明要挂到哪个项目`, warnings };
-  }
-  const key = resolveCodebuddyWorkspaceKey(ctx, dest.dir, cwd) ?? codebuddyWorkspaceKey(cwd);
+  // 项目坐标 = 源副本那个键（md5 不可逆，重算就可能落到另一个项目目录）
+  const key = src.ws;
   const projectCreated = !fs.existsSync(path.join(dest.dir, key));
   if (projectCreated) warnings.push(`project-created: 目标账号没有这个项目，按导入同一条路径补 ${path.join(dest.dir, key, 'index.json')}`);
 
-  let identical = false;
-  let diverged = false;
-  let forceReplace = false;
-  if (dst) {
-    const a = sessionCoreFingerprints(readCopyAsIr(ctx, src, wsIndex));
-    const b = sessionCoreFingerprints(readCopyAsIr(ctx, dst, wsIndex));
-    identical = a.length === b.length && a.every((x, i) => x === b[i]);
-    if (!identical) {
-      if (!force) return { ...public0, error: `content-diverged: 目标账号那份与源账号内容不同（源 ${a.length} 轮 / 目标 ${b.length} 轮），已保留两份；确认要用源覆盖目标再加 --force（会先备份目标）`, warnings, diverged: true };
-      diverged = true;
-      forceReplace = true;
-    }
-  }
   return {
     src,
-    dst,
     dest,
-    cwd,
-    identical,
-    diverged,
-    forceReplace,
+    uid,
     warnings,
-    public: { ...public0, projectCreated, workspaceKey: key, copied: keepSource, directory: cwd },
+    public: { sourceAccount, targetAccount: uid, projectCreated, workspaceKey: key, ide: srcIde },
   };
 }
 
@@ -574,55 +637,34 @@ export const codebuddyIdeWriter = {
   },
 
   /**
-   * dry-run 用的解析：只读，返回「会落到哪个账号目录、要不要补 project、动哪份副本」。
+   * dry-run 用的解析：只读，返回「会挂到哪个账号目录、要不要补 project、动哪份副本」。
    * 与 switchAccount 共用同一条解析路径，预告和真写才不会两套口径。
    */
   switchPreview(ctx, args = {}) {
     const r = resolveSwitch(ctx, args);
     if (r.error) return { ok: false, action: r.action ?? 'refused', error: r.error, warnings: r.warnings ?? [] };
-    return { ok: true, action: r.dst && r.identical ? 'already' : 'moved', ...(r.public ?? {}), warnings: r.warnings };
+    return { ok: true, action: r.action ?? 'moved', ...(r.public ?? {}), warnings: r.warnings };
   },
 
   /**
-   * 跨账号切换。这一家的账号分区是**目录**，所以：
-   *   - 归属不在列里，而在路径里 → 搬目录（正文 + 三个平行目录）
-   *   - 目标账号可能从没打开过这个项目 → history/<md5(cwd)>/index.json 必须补出来，和导入首写同一条路径
-   *   - 同一 id 可能已在目标账号里（宿主自己复制过）→ 先比核心指纹，绝不无声留两份
+   * 切账号（= 换挂载）。这一家的账号分区是**目录**，所以：
+   *   - 归属不在列里，而在路径里 → 把会话目录**搬**过去（正文 + 三个平行目录），只 move 不 copy
+   *   - 目标账号可能从没打开过这个项目 → history/<md5>/index.json 按导入同一条路径补出来（补的是索引，不是正文）
+   *   - 目标账号已有同 id → 拒绝（target-occupied）：不复制、不覆盖、不删任何一方
+   *   - 会话历史正文一个字节都不改：项目坐标沿用源副本那个 md5 键，不重算、不改写 Workspace Folder
    */
-  switchAccount(ctx, { targetId, account, ide = null, directory = null, keepSource = false, onlyImported = false, force = false } = {}) {
-    const r = resolveSwitch(ctx, { targetId, account, ide, directory, keepSource, onlyImported, force });
+  switchAccount(ctx, { targetId, account, ide = null, onlyImported = false } = {}) {
+    const r = resolveSwitch(ctx, { targetId, account, ide, onlyImported });
     const warnings = [...r.warnings];
-    if (r.error) return { ok: false, action: r.action ?? 'refused', error: r.error, sourceAccount: r.sourceAccount ?? null, targetAccount: r.targetAccount ?? null, warnings };
+    if (r.error) return { ok: false, action: r.action ?? 'refused', error: r.error, sourceAccount: r.public?.sourceAccount ?? null, targetAccount: r.public?.targetAccount ?? null, warnings };
+    if (r.action === 'already') return { ok: true, action: 'already', path: null, ...r.public, warnings };
 
-    if (r.dst && r.identical && !keepSource) {
-      // 内容一致 → 收敛成一份：备份源账号那份后删掉，并从源工作区索引里摘除条目
-      const backup = backupConversation(ctx, r.src.conv);
-      fs.rmSync(r.src.conv, { recursive: true, force: true });
-      const idxFile = path.join(r.src.dir, r.src.ws, 'index.json');
-      const idx = readJsonFileSafe(idxFile, { conversations: [], current: '' }) ?? { conversations: [], current: '' };
-      idx.conversations = (idx.conversations ?? []).filter((c) => String(c.id) !== String(targetId));
-      if (String(idx.current) === String(targetId)) idx.current = idx.conversations[0]?.id ?? '';
-      backupIfExists(idxFile, ctx, 'codebuddy-ide');
-      writeJsonFilePretty(idxFile, idx);
-      invalidateConversations(ctx);
-      return { ok: true, action: 'moved', path: r.dst.conv, backup, ...r.public, warnings: [...warnings, 'converged: 目标账号已有同一份内容，删掉源账号副本（已备份）'] };
-    }
-    if (r.dst && r.identical && keepSource) {
-      return { ok: true, action: 'already', path: r.dst.conv, ...r.public, warnings: [...warnings, 'identical-copy: 目标账号已有一份内容相同的副本，按 --keep-source 保留两处、未写入'] };
-    }
-    if (r.dst && r.forceReplace) {
-      const dropped = backupConversation(ctx, r.dst.conv);
-      fs.rmSync(r.dst.conv, { recursive: true, force: true });
-      invalidateConversations(ctx);
-      warnings.push(`target-backup-replaced: 目标账号那份已备份后被替换（${dropped}）`);
-    }
-
-    const mv = moveConversation(ctx, r.src, r.cwd, String(targetId), { destHistory: r.dest.dir, copyOnly: keepSource });
-    if (mv.moved) invalidateConversations(ctx);
-    for (const w of mv.companionWarnings ?? []) warnings.push(w);
+    const mv = mountConversation(ctx, r.src, r.dest.dir, String(targetId));
+    invalidateConversations(ctx);
+    for (const w of mv.warnings ?? []) warnings.push(w);
     if (mv.warning) warnings.push(mv.warning);
+    if (mv.error) return { ok: false, action: 'refused', error: mv.error, backup: mv.backup ?? null, ...r.public, warnings };
     warnings.push('host-restart-needed: 外部改扩展缓存不会推给宿主 UI；扩展日志出现「Loaded N conversations from HistoryStorage」或重启 IDE 才算生效');
-    if (!mv.moved) return { ok: false, action: 'refused', error: `move-failed: 没能落到目标账号（${mv.conv ?? '无'}）`, backup: mv.backup, ...r.public, warnings };
     return { ok: true, action: 'moved', path: mv.conv, backup: mv.backup, ...r.public, warnings };
   },
 

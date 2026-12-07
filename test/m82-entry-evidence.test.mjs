@@ -140,7 +140,7 @@ test('同族双装 + 无 env 信号：省略 --into 的 import 必须退出 1 �
   let code = 0;
   let out = '';
   try {
-    out = execFileSync(process.execPath, ['bin/session-sync.mjs', 'import', '--from', 'claude', '--id', 'does-not-matter'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    out = execFileSync(process.execPath, ['bin/ai-session-import.mjs', 'import', '--from', 'claude', '--id', 'does-not-matter'], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   } catch (e) {
     code = e.status ?? 1;
     out = String(e.stdout ?? '') + String(e.stderr ?? '');

@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { sandboxEnv } from './matrix-home.mjs';
 
-const BIN = path.join(import.meta.dirname, '..', 'bin', 'session-sync.mjs');
+const BIN = path.join(import.meta.dirname, '..', 'bin', 'ai-session-import.mjs');
 const J = (s) => String(s ?? '').replace(/\\/g, '/');
 
 function tmpRoot(name) {

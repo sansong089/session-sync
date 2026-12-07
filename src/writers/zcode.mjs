@@ -12,7 +12,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { turnToMessages } from './opencode-classic.mjs';
 import { tableExists, firstExisting } from '../readers/base.mjs';
-import { ensureDir, isFile } from '../util.mjs';
+import { ensureDir, isFile, cmpPath, nowMs, uuidv7 } from '../util.mjs';
 import { roleRoots } from '../roots.mjs';
 import { makeTitleSyncer } from './title-slots.mjs';
 import { insertRowFiltered, newNodeId, resolveKeyWhere, updateRowFiltered } from './base.mjs';
@@ -70,15 +70,62 @@ const nextSeq = (db, table, sessionId) => {
  * 不能用「另一个落点的值」来保：用户在侧栏改的名常常只落在 tasks，session.title 还是旧值，
  * 拿它覆盖等于用旧值顶掉用户的决定（m69 抓到过）。
  */
+function ensureProjectRow(db, directory, now) {
+  const raw = String(directory ?? '').trim();
+  if (!raw || !tableExists(db, 'projects') || !tableExists(db, 'project_roots')) return null;
+  const cleanDir = raw.replace(/[\\/]+$/, '') || raw;
+  const wantKey = cmpPath(cleanDir);
+  if (!wantKey) return null;
+  const existing = db.prepare(`
+    SELECT p.project_id, p.host_id, r.root_path
+    FROM projects p JOIN project_roots r ON r.project_id = p.project_id
+    WHERE COALESCE(p.deleted, 0) = 0
+    ORDER BY r.is_primary DESC, p.position ASC
+  `).all();
+  for (const r of existing) {
+    if (cmpPath(r.root_path) === wantKey) {
+      return { projectId: String(r.project_id), hostId: String(r.host_id || 'local'), rootPath: String(r.root_path), created: false };
+    }
+  }
+  let hostId = 'local';
+  if (tableExists(db, 'hosts')) {
+    const h = db.prepare('SELECT host_id FROM hosts ORDER BY position ASC LIMIT 1').get();
+    if (h?.host_id) hostId = String(h.host_id);
+    else insertRowFiltered(db, 'hosts', [['host_id', 'local'], ['kind', 'local'], ['position', 0]], { verb: 'INSERT OR IGNORE' });
+  }
+  const pos = Number(db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS p FROM projects WHERE COALESCE(deleted, 0) = 0').get()?.p ?? 0);
+  const projectId = uuidv7(now);
+  const name = path.basename(cleanDir) || cleanDir;
+  const insP = insertRowFiltered(db, 'projects', [
+    ['project_id', projectId],
+    ['host_id', hostId],
+    ['name', name],
+    ['name_overridden', 0],
+    ['position', pos],
+    ['pinned', 0],
+    ['deleted', 0],
+    ['created_at', now],
+    ['updated_at', now],
+  ], { ifEmpty: 'skip' });
+  if (!insP.ok || !insP.inserted) return null;
+  insertRowFiltered(db, 'project_roots', [
+    ['project_id', projectId],
+    ['root_path', cleanDir],
+    ['position', 0],
+    ['is_primary', 1],
+  ], { verb: 'INSERT OR IGNORE', ifEmpty: 'skip' });
+  return { projectId, hostId, rootPath: cleanDir, created: true };
+}
+
 function upsertTaskRow(db, row, { keepTitle = false } = {}) {
-  if (!tableExists(db, 'tasks')) return false;
+  if (!tableExists(db, 'tasks')) return { ok: false, projectCreated: null };
   // 复合主键定位走 base 的唯一出口：只按 task_id 查会跨 workspace 命中同名的另一行
   const keyWhere = resolveKeyWhere(['workspace_key', 'task_id'], [row.directory, row.taskId]);
-  if (!keyWhere.ok) return false;
-  const prevRow = keepTitle
-    ? (db.prepare(`SELECT * FROM tasks WHERE ${keyWhere.sql}`).get(...keyWhere.vals) ?? null)
-    : null;
+  if (!keyWhere.ok) return { ok: false, projectCreated: null };
+  const prevRow = db.prepare(`SELECT * FROM tasks WHERE ${keyWhere.sql}`).get(...keyWhere.vals) ?? null;
   const displayTitle = (keepTitle && String(prevRow?.title ?? '').trim()) || row.title;
+  const tsNow = Number(row.updatedAt) || Number(row.createdAt) || nowMs();
+  const proj = ensureProjectRow(db, row.directory, tsNow);
   // 按库里实际存在的列裁剪（与 session/message/part/session_entry 同一口径）：
   // 宿主换版本增删列时，硬编码列名会整条 INSERT 失败（侧栏列表里就少这条会话）。
   const metaJson = JSON.stringify({
@@ -90,6 +137,9 @@ function upsertTaskRow(db, row, { keepTitle = false } = {}) {
     mode: 'build',
   });
   const searchable = `${displayTitle} ${row.searchable}`.trim().slice(0, 2000);
+  const projectId = proj?.projectId ?? prevRow?.project_id ?? null;
+  const hostId = proj?.hostId ?? prevRow?.host_id ?? 'local';
+  const rootPath = proj?.rootPath ?? prevRow?.root_path ?? row.directory;
   const all = [
     ['workspace_key', row.directory],
     ['workspace_path', row.directory],
@@ -112,20 +162,24 @@ function upsertTaskRow(db, row, { keepTitle = false } = {}) {
     ['title_overridden', 0],
     ['meta_json', metaJson],
     ['searchable_text', searchable],
+    ['host_id', hostId],
+    ['root_path', rootPath],
+    ['project_id', projectId],
   ];
+  const updateCols = keepTitle && String(prevRow?.title ?? '').trim()
+    ? ['task_status', 'updated_at', 'searchable_text', 'deleted', 'archived', 'host_id', 'root_path', 'project_id']
+    : ['title', 'cli_title', 'task_status', 'updated_at', 'meta_json', 'searchable_text', 'deleted', 'archived', 'host_id', 'root_path', 'project_id'];
   const ins = insertRowFiltered(db, 'tasks', all, {
     onConflict: {
       conflictCols: ['workspace_key', 'task_id'],
       // DO UPDATE 的列也必须裁剪：zcode 就是栽在「INSERT 裁了、SET 写死」——
       // 老库缺 searchable_text 时，插入成功但 SET 子句报错，整条 upsert 失败
       // append 时把三处名字列从更新集里摘掉（见 keepTitle 注释）
-      updateCols: (keepTitle && String(prevRow?.title ?? '').trim()
-        ? ['task_status', 'updated_at', 'searchable_text', 'deleted', 'archived']
-        : ['title', 'cli_title', 'task_status', 'updated_at', 'meta_json', 'searchable_text', 'deleted', 'archived']),
+      updateCols,
     },
     ifEmpty: 'skip',
   });
-  return Boolean(ins.ok && ins.inserted);
+  return { ok: Boolean(ins.ok && ins.inserted), projectCreated: proj?.created ? proj.rootPath : null };
 }
 
 /**
@@ -356,8 +410,11 @@ export const zcodeWriter = {
         const firstUser = (session.turns ?? []).find((t) => t.role === 'user');
         const searchable = JSON.stringify(firstUser?.items ?? '').slice(0, 600);
         // append 不动侧栏显示名：标题只由 syncTitle 通道写（带 title_overridden guard）
-        if (!upsertTaskRow(idb, { directory, taskId: String(targetId), title, createdAt, updatedAt, searchable }, { keepTitle: mode === 'append' })) {
+        const up = upsertTaskRow(idb, { directory, taskId: String(targetId), title, createdAt, updatedAt, searchable }, { keepTitle: mode === 'append' });
+        if (!up.ok) {
           warnings.push('tasks-table-absent: tasks-index 里没有 tasks 表，侧栏不会列出');
+        } else if (up.projectCreated) {
+          warnings.push(`project-created: 已在 tasks-index 新建项目 ${up.projectCreated}`);
         }
         idb.exec('COMMIT');
       } catch (err) {
@@ -377,5 +434,34 @@ export const zcodeWriter = {
     }
 
     return { ok: true, targetId, path: file, lines: inserted, mode, warnings, directory };
+  },
+
+  ensureIndex(ctx, { targetId, title = '', cwd = '', createdAt, updatedAt } = {}) {
+    const directory = String(cwd || workspaceKeyOf(ctx, targetId) || '').trim();
+    const idxFile = indexDb(ctx);
+    if (!directory || !isFile(idxFile)) return { ok: false, changed: false, warnings: [] };
+    const warnings = [];
+    const now = nowMs();
+    const idb = new DatabaseSync(idxFile);
+    try {
+      idb.exec('PRAGMA busy_timeout = 8000');
+      idb.exec('BEGIN IMMEDIATE');
+      const up = upsertTaskRow(idb, {
+        directory,
+        taskId: String(targetId),
+        title: fitTitleFor('zcode', title).value || 'imported session',
+        createdAt: Number(createdAt) || now,
+        updatedAt: Number(updatedAt) || Number(createdAt) || now,
+        searchable: '',
+      }, { keepTitle: true });
+      idb.exec('COMMIT');
+      if (up.projectCreated) warnings.push(`project-created: 已在 tasks-index 新建项目 ${up.projectCreated}`);
+      return { ok: up.ok, changed: up.ok, warnings };
+    } catch {
+      try { idb.exec('ROLLBACK'); } catch { /* ignore */ }
+      return { ok: false, changed: false, warnings: [] };
+    } finally {
+      try { idb.close(); } catch { /* ignore */ }
+    }
   },
 };

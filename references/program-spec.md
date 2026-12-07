@@ -1,4 +1,4 @@
-# 21 个变体的支持规格（session-sync 程序规格）
+# 21 个变体的支持规格（ai-session-import 程序规格）
 
 本文件登记**本程序**对 21 个变体的支持规格：根定位、标题同步、读写侧规矩、导入与并发、
 可写性矩阵、落点策略、账号切换，以及写入宿主时本工具自己的注入约定。
@@ -64,6 +64,7 @@
   注册表读不到只是「不知道」，沿用 `<home>\Documents`，不当成搬走过。
 - 各变体的官方环境变量见 [`agent-storage.md`](agent-storage.md) 的 V1；本工具自造的 `pin` 变量见「宿主注入约定」。表里没有的变量 = 本家没有官方变量
   （`antigravity`、`cursor` 就没有），那种家只能靠探测或 `--data-root`。
+- `antigravity` 的运行时配置根为 `<home>/.gemini/antigravity/`（Hub 数据根），全局技能目录（`skillsDirOf`）独立在 `<home>/.gemini/config/skills/`（按 `home` 基准派生，不落在 Hub 数据根下）。
 
 图例：**写** = 能否作为导入目标。
 
@@ -125,6 +126,7 @@
 | claude | 正文 `ai-title` 行（`pick:'last'`：每会话 6–23 条，读侧最后一条胜出）；create 时补一行 |
 | codex | 线程库 `threads.title`；`threads.name` 作 guard（用户手动改名才有的列） |
 | codebuddy-ide | 工作区 `index.json` 的 `conversations[id].name`（数组元素按 id 定位，绝不新建条目） |
+| antigravity | 摘要库 `conversation_summaries.title`、`conversations_fts`（`chunk_index = -1` 行的 `title`）与 `<hub根>/annotations/<id>.pbtxt`（`title` 文本字段） |
 | zcode（guard） | `tasks.title_overridden`（数字位：=1 才算已定名；=0 不能永久挡住同步） |
 
 ### 标题长度的口径（读不截、写按容量截、比对用截断值）
@@ -238,7 +240,7 @@ WorkBuddy 的 `transport`/`unread`/`thought_level` 就不在 baseline 里 ——
 
 - doubao 只读（写侧取证定案，见 [`agent-storage.md`](agent-storage.md) §22 V7）：侧栏 = 云端 + IndexedDB 缓存，
   本地 `.sessions` 只是 agent 运行时工作区、不是会话注册表；外部写入三处 oracle（GUI / 缓存库 / 启动日志）
-  全阴性 → 与 antigravity / cursor 同档，不注册 writer。
+  全阴性 → 与 cursor 同档，不注册 writer。
 - 会话粒度落在 `.sessions/<chatId>`：多 agent 角色目录（`m_` main / `o_` organizer / `s_` subagent）归一为一条会话，
   main 的 trajectory 作主线，其余 agent 只进 `meta.agents` 名册；无 trajectory 的空 agent 目录跳过。
 - 首轮用户消息只在 `assignment.md`（不进 trajectory），第 2 轮起两边都有：先解析 assignment 的需求块
@@ -378,12 +380,7 @@ WorkBuddy 的 `transport`/`unread`/`thought_level` 就不在 baseline 里 ——
 - 多来源导入按原有身份及核心前缀去重。被覆盖副本的压缩标记可补给保留副本，仅限同源、核心前缀仍一致、同轮用户块可按文本顺序一一对齐。执行重新读取并比对来源。存量目标正文相同仍按 `skip` 处理。
 - mimo 孤儿 `tool_result`：源侧有回执但同轮找不到调用时，只落一个 `state.input=null` 的 tool 部件，
   读侧不得据此再补一个 `tool_call`（会让核心指纹多一项）。
-- workbuddy 项目会话必须写宿主空间归属：`sessions.space_id` 按 cwd 认领已登记且 active 的
-  `spaces.id`（路径按统一分隔符/大小写比较，优先 `primary_folder_path`，再
-  `create_folder_path`），新建行写入、存量导入行仅在为空时补；认不到保持 NULL（宿主按 legacy 处理），
-  宿主原生行与非空归属一律不覆盖。侧栏项目页按 `space_id` 过滤，留 NULL 会出现「正文与索引都在、
-  但项目下不显示」。旧版宿主没有 `spaces` 表或 `sessions.space_id` 列时，整段判据按存在性自动跳过，
-  写入/自愈行为与修复前完全一致（真机旧形态与端到端回归见 m90）。
+- workbuddy 项目会话必须写宿主空间归属：`sessions.space_id` 按目标账号的 `user_id`（有 `spaces.user_id` 时）+ `device_id` + cwd 认领已登记且 active 的本地 `spaces.id`（路径按统一分隔符/大小写比较，优先 `primary_folder_path`，再 `space_folders.path`，两者均空时再看 `create_folder_path`）：导入新建行写入、存量导入行仅在为空时补、认不到保持 NULL（宿主按 legacy 处理），宿主原生行与非空归属在导入流程里一律不覆盖；`switch-account` 切换本地项目会话时则会同步重绑 `sessions.space_id`，目标账号缺少该项目空间时按宿主 `spaces` + `space_folders` 契约补建（哪怕旧版本曾经只改了 `user_id`、留着旧账号 `space_id` 或 NULL 也能在复跑时修复）。侧栏项目页按 `space_id` 过滤，留 NULL 或挂在别的账号空间下都会出现「正文与索引都在、但项目下不显示」。旧版宿主没有 `spaces` 表或 `sessions.space_id` 列时，整段判据按存在性自动跳过，写入/自愈/切账号行为与修复前完全一致（真机旧形态与端到端回归见 m90 与 m51）。
 - qoder 三层写入：CLI 正文 jsonl + `main.sqlite` 的 `chat_sessions` 行 + `chat_session_messages` 投影；
   旧代 `local.db` 是上一代密文存储，只降级读、不参与写入。
 - opencode 自愈：`import --apply` 在写入前对历史导入行做一次性迁移 —— 裸 uuid / `ses_<32hex>`
@@ -457,6 +454,11 @@ WorkBuddy 的 `transport`/`unread`/`thought_level` 就不在 baseline 里 ——
 - freebuff 宿主无 skill 机制：`install` 会在项目 `.agents/` 生成 TS 薄封装模板，不写宿主自己的技能目录。
 - kilo 写侧判代际：`kilo.db` 存在 → 只写库（不再产出任务目录）；否则写任务目录 + `taskHistory` 索引。旧版机器走旧契约、升级后自动切到库。两代存储都不在**且配置根也不在**时是第三态 `kilo-store-absent` —— 那是「这家没装」而不是「要新建」，只有这一态让 `canWrite` 返回 false，前两态照常写。
 - opencode v1 库不可写（会报 `session_v2-missing`）：可写性矩阵里的 opencode 指 v2 schema 的库；v1 形态只作读侧兼容。
+- antigravity Hub 写入遵循宿主 `language_server` 实证契约：目标会话 ID 纳入 `identity.UUID_FAMILY` 生成 36 位带连字符 UUID；单库创建/写入启用 WAL 并置 `PRAGMA user_version = 1`（缺之则宿主初始化校验报错 `trajectory db is not initialized` 并跳过该会话）；时间字段采用标准 `google.protobuf.Timestamp` 纳秒（`1e6` 换算毫秒）；`metadata.f20.f4` 写 `cascade_id`（`f2` 为 `step_index`）、`step_payload.f19.f3` 写 `TextOrScopeItem`、`f140` 写 `CortexStepGeneric`（读侧兼容旧简单字符串兜底）；`conversation_summaries` 同步生成 `raw_summary`（`CascadeTrajectorySummary` protobuf）与最后用户输入步下标 `last_user_input_step_index`（无则 `-1`）；`turnSteps` 若在 `tool_call` 之后直接遇到助手 `reasoning` / `message`（例如用户中断提示，中间无 `tool_result`），先 flush 当前带 `toolCalls` 的助手步再另起助手步，防止读回重排顺延引发 `verify` 失配。
+- antigravity 压缩边界保真（纳入 `verify.mjs` 的 `COMPACTION_TARGETS`）：纯压缩轮写宿主原生 `STEP_CHECKPOINT`（`step_type=23`、`status=3`、`metadata.f3=5`），`step_payload.f30` 填入 `checkpoint_index`、`included_step_index_start`、`included_step_index_end`、裸 `session_summary`（`f5`）、`render_latest_checkpoint=1` 与最近最多 10 条真实用户请求 `captured_user_requests`（追加模式从现库续接编号与起始下标）；摘要不写进 `conversations_fts.user_body`，也不算作 `last_user_input_step_index`。混排真实用户文本或含附件的轮次在 `STEP_USER` 内用 `<cb_summary>` 片段标记；读侧跳过 `status=5` 与 `intent_only` 检查点、将有效 `STEP_CHECKPOINT` 还原为 `compact:true` 用户轮（`list` 同口径计数），并通过 `src/text.mjs` 的 `splitCompactionSegments`（与 `opencode` 共用）在 `STEP_USER` 读回混排压缩片段。
+- antigravity Hub 写入与自愈：`projectIdFor` 按标准化路径相等匹配工作区 URI（拒绝子串误命中）并优先主桌面 `project_id`（非 CLI、行数最多）；写后同时落 `<hub根>/annotations/<id>.pbtxt` 的 `title:"..."`（append 仅补缺不覆写 `last_user_view_time`）并按宿主两层格式写 `conversations_fts`（`chunk_index=-1` 纳秒时间戳元数据行 + `chunk_index=0` 正文块）；`syncTitle` 同步摘要标题、FTS 标题与 `.pbtxt` 注解；`repair` 仅按 `.db.session-sync.json` sidecar 认领自有导入会话，清理双失孤儿 sidecar，恢复被 `reconcile` 清空的标题与 `raw_summary.f15.f1`/`.pbtxt` 注解并迁移旧单行 FTS，`relocate` 同步工作区 URI、`project_id`、无损补丁后的 `raw_summary`/`trajectory_metadata_blob` 与 FTS 元数据，`ensureIndex` 在 skip 分支触发同等自愈。
+- codex 项目注册同步：`registerThread` 与读侧 `projectRegistry` 同时对接 `state_<N>.sqlite` 的 `projects` + `project_roots` 与兼容 `.codex-global-state.json`（`local-projects` / `thread-project-assignments`），新版缺失项目自动创建且不污染 `switch-account`（切账号仍按安装共享项目、只改 `threads.creator_*`）。
+- zcode 与 freebuff 项目落点：zcode `upsertTaskRow` 与 `ensureIndex` 自动在 `v2/tasks-index.sqlite` 的 `projects` + `project_roots` 按 `root_path` 匹配或新建项目并回填 `tasks.project_id` / `root_path` / `host_id`；freebuff `relocate` 与重写路径同步更新 `run-state.json` 的 `projectRoot`/`cwd` 并补登 `recent-projects.json`。
 - 写前备份、复合键 WHERE、db 写入按实际列裁剪、标题单一通道等统一机制见 §0.5 / §0.6。
 - 多形态产品（cline / kilo / codebuddy / qoder 等）写哪一份：按 [`environment.md`](environment.md) §4.1 的顺序定 ——
   **用户明示 > 调用本 skill 的 agent 的形态 > 目标产品唯一形态 > 报 `form-ambiguous`**；
@@ -616,10 +618,10 @@ zcode / minimax 本轮由只读转为可写，取证结论见 [`agent-storage.md
 
 | 变体 | 判为非项目的依据 | 账户来源 / 能否切账号 |
 | --- | --- | --- |
-| codex | `session_meta` 无 `git` 键（105/105 一致），或 cwd 命中 `~/Documents/Codex` | `creator_user_id` / `creator_account_id`（线程库 `threads` 两列 + rollout 首行同名字段）。**可切**：两处一起翻；`local-projects` 注册表按安装共享，与账号无关。导入时这两列取 `<CODEX_HOME>/auth.json` 的当前登录（读不到就留 NULL，与宿主自己那 314/356 行同形），**不会**写来源会话的账号。宿主列表是否按它过滤仍**未取证** |
+| codex | `session_meta` 无 `git` 键（105/105 一致），或 cwd 命中 `~/Documents/Codex` | `creator_user_id` / `creator_account_id`，**只登记在线程库 `threads` 两列**。**可切**：切换**只改这两列**（挂载登记），rollout 历史正文（含 `.jsonl.zst`）一个字节不动；线程库没有该行 → `mount-row-absent` 拒绝，绝不退回改 rollout；**读侧归属以 `threads` 行为准**；`local-projects` 注册表按安装共享，与账号无关。导入时这两列取 `<CODEX_HOME>/auth.json` 的当前登录（读不到就留 NULL，与宿主自己那 314/356 行同形），**不会**写来源会话的账号。宿主列表是否按它过滤仍**未取证** |
 | codebuddy | 会话行没有 `cwd`（通用 empty-cwd 兜底）→ 非项目；CLI 只有 `projects/<slug>`，没有非项目桶 | 有登录态（`~/.codebuddy/inspiration/<uid>/` 与 workbuddy 同源 uid），但会话行不带归属 → **不可切** |
-| codebuddy-ide | cwd 来自首条 user 文本的 `<user_info> Workspace Folder`（缺失时 md5→工作区索引反查）；cwd 为空（通用 empty-cwd 兜底）→ 非项目；宿主没有非项目桶（`none`），导入要 `--cwd` | **账号 = 目录层** `Data/<user>/<ide>/<uid>/`。**可切**，且这是唯一「项目也按账号分区」的宿主：`history/<md5(项目路径)>/` 与 `check-point`/`file-tree`/`plan-task` 同坐标平行目录都在账号目录内，实测两账号的 md5 集合几乎不相交 → 切换必须顺带补项目。当前登录 uid 本机无可信落点，`accounts` 固定报 `current: null` |
-| workbuddy | ① 先看 cwd 形态是否命中 `<home>/WorkBuddy[ AI]*/<四种代际叶子>`；② `is_playground=1` 只作新版辅助（旧代不可靠：compact14 代 17 置位 / 67 未置位） | `sessions.user_id`；**当前登录 uid 的唯一权威来源是 `<root>/storage/skeleton/account-snapshot.json → primary.uid`**。**可切**（改列）。`workspaces`/`workspace_trust_decisions`/`projects/<slug>` 按安装共享，不需补项目；intl 实测两账号行并存（124 + 10） |
+| codebuddy-ide | cwd 来自首条 user 文本的 `<user_info> Workspace Folder`（缺失时 md5→工作区索引反查）；cwd 为空（通用 empty-cwd 兜底）→ 非项目；宿主没有非项目桶（`none`），导入要 `--cwd` | **账号 = 目录层** `Data/<user>/<ide>/<uid>/`。**可切**，且这是唯一「项目也按账号分区」的宿主：`history/<md5(项目路径)>/` 与 `check-point`/`file-tree`/`plan-task` 同坐标平行目录都在账号目录内，实测两账号的 md5 集合几乎不相交 → 切换必须顺带补项目（补 `history/<md5>/index.json` 索引）。切换 = **搬**目录：只 move 不 copy、源侧必须清空（落盘后做 `source-residue` 校验），目标账号已有同 id → `target-occupied` 拒绝（不复制、不覆盖、不删任何一方）；会话历史正文一个字节不改，项目坐标沿用源副本那个 md5 键。**只能在本 IDE 层内切**（`--ide` 指向另一层 = `cross-app-refused`，跨 app 是 import 的活）。当前登录 uid 本机无可信落点，`accounts` 固定报 `current: null` |
+| workbuddy | ① 先看 cwd 形态是否命中 `<home>/WorkBuddy[ AI]*/<四种代际叶子>`；② `is_playground=1` 只作新版辅助（旧代不可靠：compact14 代 17 置位 / 67 未置位） | `sessions.user_id` + 新版按 `user_id` / `device_id` 分区的 `spaces` / `space_folders`；**当前登录 uid 的唯一权威来源是 `<root>/storage/skeleton/account-snapshot.json → primary.uid`**。**可切**（改 `sessions.user_id`，并在存在 `spaces` 表与 `sessions.space_id` 列时同步重绑本地项目会话的 `sessions.space_id`；目标账号没有该项目时按宿主契约补建 `spaces` + `space_folders` 行，non-project / `is_playground=1` 与无 `spaces` 老库不动空间）。intl 实测两账号行并存（124 + 10） |
 | minimax | `is_default_workspace=1` / `project_kind='default'` | 有登录态（`~/.minimax/local-runtime.auth.json → realUserID`、leveldb `UNIQUE_USER_ID`），`local_runtime_sessions` 无账号列 → **不可切**；唯一按账号键控的是项目显示别名 `mavis.remote-control.project-aliases.v1:<account>` |
 | dsh | cwd 在 `defaultWorkspaceId` 指向的目录下（`~/.dsh/storages/workspace.json`） | `~/.dsh/.credentials.yaml` 的 refs 有 6 个具名账号引用，但那是**多供应商凭据池**（谁付费），会话体解出来无账号字段 → **不可切** |
 | mimo | 优先库内信号 `session.project_id='global'`（与 `directory LIKE '%XiaomiMiMoProjects%'` 实测 16/16 重合，目录前缀只作兜底） | 库内 `account`/`account_state` 表存在（实测 0 行），桌面登录在 `%APPDATA%/Xiaomi MiMo/xiaomi-last-confirmed.json → userId`；`session`/`project` 无账号列 → **不可切** |
@@ -631,8 +633,11 @@ zcode / minimax 本轮由只读转为可写，取证结论见 [`agent-storage.md
 | doubao | reader 显式信号 `scope='none'`（agent 模式会话是云端聊天；cwd 来自 Preferences 的 workspace 映射，无映射留空）→ 一律非项目 | 云端账号；本地 `.sessions` 树无账号维度 → **不可切**（当前账号 uid 的读取来源待证，见 agent-storage §22 V2） |
 
 读侧一律**不按账户过滤**（全量导入），写侧统一归目标宿主当前登录账号。
+`switch-account` 的两条硬口径（用户 2026-12-04 定）：
+① **一定是同一个 app 内部的事** —— `--into` 只接受一个变体，codebuddy-ide 的 `--ide` 也只允许会话本来就在的那一层；跨 app 一律 `cross-app-refused`，a app → b app 是 `import` 的活。
+② **纯挂载变化** —— 只 move 不 copy（不造出第二份会话）、不改会话历史正文（CodeBuddy 的会话 `index.json` + `messages/*`、Codex 的 rollout/`.jsonl.zst` 逐字节不变）；改的只是「这条挂在谁名下」的登记（列 / 目录坐标 / 工作区索引）。
 「有登录态」与「会话按账号分区」是两件事，决定 `switch-account` 能不能做的只有后者：
-逐家的取证路径写在 `src/accounts.mjs` 的 `ACCOUNT_MODEL`，现查用 `session-sync accounts`，
+逐家的取证路径写在 `src/accounts.mjs` 的 `ACCOUNT_MODEL`，现查用 `ai-session-import accounts`，
 可切名单由 `test/m52` 与该表双向锁定（曾经因为扫描深度参数写错，把三层深的库整批漏扫成「没有账号概念」）。
 注册表类名单（如 codex 的 `projectless-thread-ids`）里挂着的会话**不能拿来改判**——
 那是「未挂到侧栏项目」而不是「非项目会话」，实测有 112 条「有 git + 项目 cwd」的会话同样在里面。

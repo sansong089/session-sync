@@ -94,6 +94,21 @@ function fingerprints(ctx, id) {
   return s ? s.turns.map((t) => JSON.stringify(t.items.map((i) => i.text ?? i.name ?? ''))) : null;
 }
 
+/** 会话历史正文的逐字节摘要：会话自己的 index.json + messages/*.json（不含 sidecar / 工作区索引） */
+function convBodyHash(convDir) {
+  const parts = [];
+  const walk = (dir, rel) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const p = path.join(dir, e.name);
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(p, r);
+      else if (r === 'index.json' || r.startsWith('messages/')) parts.push(`${r}:${crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')}`);
+    }
+  };
+  walk(convDir, '');
+  return parts.join('|');
+}
+
 function switchTo(ctx, { id, account, opts = {}, planOpts = {} }) {
   const plan = planSwitch(ctx, { variant: 'codebuddy-ide', ids: [id], account, ...planOpts });
   assert.equal(plan.fatal, undefined, JSON.stringify(plan));
@@ -132,6 +147,32 @@ test('切到没有该项目的账号：补出 history/<md5>/index.json，正文�
   assert.equal(readSession('codebuddy-ide', ctx, 'conv-1').session.account?.id, B_UID, '读回的归属要是目标账号');
 });
 
+test('挂载不变式：只 move 不 copy（源侧零残留），会话历史正文逐字节不变', () => {
+  const ctx = ctxFor(tmpHome('mount-invariants'));
+  const cwd = path.join(ctx.home, 'proj', 'mount');
+  const seeded = seedConversation(ctx, { uid: A_UID, cwd, convId: 'conv-m', turns: 2, withCompanions: true });
+  const bodyBefore = convBodyHash(seeded.conv);
+
+  const { results } = switchTo(ctx, { id: 'conv-m', account: B_UID });
+  assert.equal(results[0].ok, true, JSON.stringify(results[0]));
+
+  // ① 不造第二份：源坐标与四个平行目录的源坐标都必须不存在，全网只剩目标那一份
+  const allCopies = listSessions('codebuddy-ide', ctx, {}).sessions.filter((s) => s.id === 'conv-m');
+  assert.equal(allCopies.length, 1, '同 id 只能有一行');
+  assert.equal(allCopies[0].copies.length, 1, `只能剩一处副本：${JSON.stringify(allCopies[0].copies)}`);
+  assert.ok(!fs.existsSync(seeded.conv), '源账号正文目录必须消失');
+  for (const kind of ['check-point', 'file-tree', 'plan-task']) {
+    assert.ok(!fs.existsSync(path.join(accountDir(ctx, A_UID, kind), seeded.key, 'conv-m')), `${kind} 源坐标必须清空`);
+  }
+
+  // ② 历史正文逐字节不变（不重写 Workspace Folder、不改 messages/*.json、不改会话自己的 index.json）
+  const moved = path.join(accountDir(ctx, B_UID), seeded.key, 'conv-m');
+  assert.equal(convBodyHash(moved), bodyBefore, '会话历史正文必须逐字节不变（切账号不改历史）');
+
+  // ③ 项目坐标沿用源副本那个 md5 键（不是按 cwd 重算出来的另一个键）
+  assert.ok(fs.existsSync(path.join(accountDir(ctx, B_UID), seeded.key, 'conv-m')), '必须落在源副本那个工作区键下');
+});
+
 test('重跑幂等：第二次只剩目标副本，动作是 already 且不再写文件', () => {
   const ctx = ctxFor(tmpHome('idempotent'));
   const cwd = path.join(ctx.home, 'proj', 'beta');
@@ -147,33 +188,50 @@ test('重跑幂等：第二次只剩目标副本，动作是 already 且不再�
   assert.equal(fs.statSync(file).mtimeMs, mtime, '第二次不该重写文件');
 });
 
-test('--keep-source 时两处都留一份', () => {
-  const ctx = ctxFor(tmpHome('keep-source'));
+test('目标账号已有同 id → target-occupied 拒绝：不复制、不覆盖、不删任何一方', () => {
+  const ctx = ctxFor(tmpHome('occupied'));
   const cwd = path.join(ctx.home, 'proj', 'gamma');
-  seedConversation(ctx, { uid: A_UID, cwd, convId: 'conv-3', turns: 1 });
-  fs.mkdirSync(accountDir(ctx, B_UID), { recursive: true });
-  const { results } = switchTo(ctx, { id: 'conv-3', account: B_UID, opts: { keepSource: true } });
-  assert.equal(results[0].ok, true, JSON.stringify(results[0]));
-  assert.ok(fs.existsSync(path.join(accountDir(ctx, A_UID), wsKey(cwd), 'conv-3', 'index.json')), '源账号那份要留着');
-  assert.ok(fs.existsSync(path.join(accountDir(ctx, B_UID), wsKey(cwd), 'conv-3', 'index.json')), '目标账号多一份');
-  assert.equal(wsIndex(ctx, A_UID, wsKey(cwd)).conversations.length, 1, '源索引条目不能被摘掉');
-  assert.ok((results[0].warnings ?? []).some((w) => /copied:/.test(w)), JSON.stringify(results[0].warnings));
+  const a = seedConversation(ctx, { uid: A_UID, cwd, convId: 'conv-3', turns: 3 });
+  const b = seedConversation(ctx, { uid: B_UID, cwd, convId: 'conv-3', turns: 1 });
+  const aBefore = convBodyHash(a.conv);
+  const bBefore = convBodyHash(b.conv);
+
+  const { results } = switchTo(ctx, { id: 'conv-3', account: B_UID });
+  assert.equal(results[0].ok, false, JSON.stringify(results[0]));
+  assert.match(String(results[0].error), /target-occupied/, JSON.stringify(results[0]));
+  assert.equal(convBodyHash(a.conv), aBefore, '源账号那份一个字节都不许动');
+  assert.equal(convBodyHash(b.conv), bBefore, '目标账号那份一个字节都不许动');
+  assert.equal(listSessions('codebuddy-ide', ctx, {}).sessions.find((s) => s.id === 'conv-3').copies.length, 2, '两份都还在（本来就有，不是我们造的）');
 });
 
-test('目标账号已有同 id 但内容不同 → refused content-diverged；--force 才替换且先备份目标', () => {
-  const ctx = ctxFor(tmpHome('diverged'));
-  const cwd = path.join(ctx.home, 'proj', 'delta');
-  seedConversation(ctx, { uid: A_UID, cwd, convId: 'conv-4', turns: 3 });
-  seedConversation(ctx, { uid: B_UID, cwd, convId: 'conv-4', turns: 1 });
-  const refused = switchTo(ctx, { id: 'conv-4', account: B_UID });
-  assert.equal(refused.results[0].ok, false, JSON.stringify(refused.results[0]));
-  assert.match(String(refused.results[0].error), /content-diverged/, JSON.stringify(refused.results[0]));
-  assert.equal(readSession('codebuddy-ide', ctx, 'conv-4').session.turns.length, 3, '拒绝时源副本（更长）仍在盘上，内容没被动');
+test('跨 IDE 层（另一个 app）一律拒绝：CodeBuddyIDE 的会话不许挂到 VSCode', () => {
+  const ctx = ctxFor(tmpHome('cross-app'));
+  const cwd = path.join(ctx.home, 'proj', 'cross');
+  seedConversation(ctx, { uid: A_UID, cwd, convId: 'conv-x', turns: 1 });
+  const { results } = switchTo(ctx, { id: 'conv-x', account: B_UID, planOpts: { ide: 'VSCode' } });
+  assert.equal(results[0].ok, false, JSON.stringify(results[0]));
+  assert.match(String(results[0].error), /cross-app-refused/, JSON.stringify(results[0]));
+  assert.ok(!fs.existsSync(path.join(dataRoot(ctx), B_UID, 'VSCode')), '被拒时不能在另一个 app 里造任何目录');
+});
 
-  const forced = switchTo(ctx, { id: 'conv-4', account: B_UID, opts: { force: true } });
-  assert.equal(forced.results[0].ok, true, JSON.stringify(forced.results[0]));
-  assert.ok((forced.results[0].warnings ?? []).some((w) => /target-backup-replaced/.test(w)), JSON.stringify(forced.results[0].warnings));
-  assert.ok(!fs.existsSync(path.join(accountDir(ctx, A_UID), wsKey(cwd), 'conv-4')), '强制替换后源账号不再留副本');
+test('恢复不出项目目录也照切：项目坐标沿用源副本的 md5 键，不改写正文', () => {
+  const ctx = ctxFor(tmpHome('no-cwd'));
+  const cwd = path.join(ctx.home, 'proj', 'eta');
+  const seeded = seedConversation(ctx, { uid: A_UID, cwd, convId: 'conv-5', turns: 1 });
+  // 抹掉正文里的 Workspace Folder 注入：旧实现会因此报 cwd-required
+  for (const f of fs.readdirSync(path.join(seeded.conv, 'messages')).map((n) => path.join(seeded.conv, 'messages', n))) {
+    const raw = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const payload = JSON.parse(raw.message);
+    payload.content = payload.content.map((b) => ({ ...b, text: String(b.text).replace(/<user_info>[\s\S]*?<\/user_info>/g, '').trim() }));
+    raw.message = JSON.stringify(payload);
+    fs.writeFileSync(f, JSON.stringify(raw), 'utf8');
+  }
+  const bodyBefore = convBodyHash(seeded.conv);
+  fs.mkdirSync(accountDir(ctx, B_UID), { recursive: true });
+  const { results } = switchTo(ctx, { id: 'conv-5', account: B_UID });
+  assert.equal(results[0].ok, true, JSON.stringify(results[0]));
+  assert.ok(results[0].path.includes(seeded.key), `必须沿用源副本的工作区键：${results[0].path}`);
+  assert.equal(convBodyHash(results[0].path), bodyBefore, '正文一个字节都不许改');
 });
 
 test('--only-imported 拒绝宿主原生行；带 session-sync 标记的行放行', () => {
@@ -197,30 +255,6 @@ test('宿主原生行默认允许切，但逐条打 foreign-switch-authorized �
   const { results } = switchTo(ctx, { id: 'native-2', account: B_UID });
   assert.equal(results[0].ok, true, JSON.stringify(results[0]));
   assert.ok((results[0].warnings ?? []).some((w) => /foreign-switch-authorized/.test(w)), JSON.stringify(results[0].warnings));
-});
-
-test('恢复不出项目目录时拒绝并要 --cwd，绝不造宿主不打开的目录', () => {
-  const ctx = ctxFor(tmpHome('cwd-required'));
-  const cwd = path.join(ctx.home, 'proj', 'eta');
-  const seeded = seedConversation(ctx, { uid: A_UID, cwd, convId: 'conv-5', turns: 1 });
-  // 抹掉正文里的 Workspace Folder 注入，并保证 md5→路径 反查也取不到
-  const msgFile = fs.readdirSync(path.join(seeded.conv, 'messages')).map((f) => path.join(seeded.conv, 'messages', f));
-  for (const f of msgFile) {
-    const raw = JSON.parse(fs.readFileSync(f, 'utf8'));
-    const payload = JSON.parse(raw.message);
-    payload.content = payload.content.map((b) => ({ ...b, text: String(b.text).replace(/<user_info>[\s\S]*?<\/user_info>/g, '').trim() }));
-    raw.message = JSON.stringify(payload);
-    fs.writeFileSync(f, JSON.stringify(raw), 'utf8');
-  }
-  fs.mkdirSync(accountDir(ctx, B_UID), { recursive: true });
-  const r = switchTo(ctx, { id: 'conv-5', account: B_UID });
-  assert.equal(r.results[0].ok, false, JSON.stringify(r.results[0]));
-  assert.match(String(r.results[0].error), /cwd-required/, JSON.stringify(r.results[0]));
-  assert.equal(fs.readdirSync(accountDir(ctx, B_UID)).length, 0, '拒绝时不能在目标账号里造任何目录');
-
-  const fixed = switchTo(ctx, { id: 'conv-5', account: B_UID, planOpts: { cwd: path.join(ctx.home, 'proj', 'eta2') } });
-  assert.equal(fixed.results[0].ok, true, JSON.stringify(fixed.results[0]));
-  assert.ok(fixed.results[0].path.includes(wsKey(path.join(ctx.home, 'proj', 'eta2'))), JSON.stringify(fixed.results[0]));
 });
 
 test('读侧把账号与全部副本暴露出来（只展示，不按账号过滤）', () => {

@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { sandboxEnv } from './matrix-home.mjs';
 
-const BIN = path.join(import.meta.dirname, '..', 'bin', 'session-sync.mjs');
+const BIN = path.join(import.meta.dirname, '..', 'bin', 'ai-session-import.mjs');
 
 function tmpRoot(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `ss-m16-${name}-`));

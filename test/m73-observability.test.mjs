@@ -16,7 +16,7 @@ import { sandboxEnv } from './matrix-home.mjs';
 import { makeCtx } from '../src/hosts.mjs';
 import { backupsOf, strayBackups } from './backup-fixture.mjs';
 
-const BIN = path.join(import.meta.dirname, '..', 'bin', 'session-sync.mjs');
+const BIN = path.join(import.meta.dirname, '..', 'bin', 'ai-session-import.mjs');
 
 function tmpRoot(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `ss-m73-${name}-`));

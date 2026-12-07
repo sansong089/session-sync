@@ -103,7 +103,9 @@ const FLAGS = {
   show: ['from', 'data-root'],
   status: ['from', 'into', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'include-degraded', 'data-root', 'trace-entry'],
   import: ['from', 'into', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'include-degraded', 'cwd', 'account', 'placement', 'apply', 'dry-run', 'force', 'no-lock', 'lock-timeout', 'data-root', 'trace-entry', 'allow-family-duplicate'],
-  'switch-account': ['into', 'id', 'account', 'ide', 'cwd', 'keep-source', 'only-imported', 'apply', 'dry-run', 'force', 'no-lock', 'lock-timeout', 'data-root', 'trace-entry'],
+  // 切账号是「同一个 app 内部换挂载」：不给 --keep-source（复制会造出第二份会话）、
+  // 不给 --force（覆盖会毁掉目标账号那份历史）、不给 --cwd（换项目不是换账号，且会改写正文）。
+  'switch-account': ['into', 'id', 'account', 'ide', 'only-imported', 'apply', 'dry-run', 'no-lock', 'lock-timeout', 'data-root', 'trace-entry'],
   verify: ['into', 'expect', 'mode', 'strict', 'data-root', 'trace-entry'],
   repair: ['into', 'id', 'apply', 'dry-run', 'data-root'],
   // install / uninstall 也会调 ctxFromArgs（那里读 --data-root），白名单漏了它就会
@@ -805,7 +807,7 @@ function cmdAccounts(args, asJson) {
   return EXIT.OK;
 }
 
-/** 把已存在的会话换到另一个账号（按 id 点名；默认 dry-run） */
+/** 把已存在的会话换到另一个账号（按 id 点名；默认 dry-run）。只在同一个 app 内部换挂载。 */
 function cmdSwitchAccount(args, asJson) {
   const intoRaw = parseList(getFlag(args, 'into'));
   const check = validateVariants(intoRaw, '--into');
@@ -836,18 +838,14 @@ function cmdSwitchAccount(args, asJson) {
   const opts = {
     account,
     ide: getFlag(args, 'ide') || null,
-    cwd: getFlag(args, 'cwd') || null,
     apply,
-    force: args.includes('--force'),
-    keepSource: args.includes('--keep-source'),
     onlyImported: args.includes('--only-imported'),
     lock: !args.includes('--no-lock'),
     lockTimeoutMs: Number(getFlag(args, 'lock-timeout')) || 30000,
   };
 
-  const plans = [];
-  for (const v of variants) plans.push(planSwitch(ctx, { variant: v, ids, account: opts.account, ide: opts.ide, cwd: opts.cwd }));
-  const results = plans.flatMap((plan) => executeSwitch(ctx, plan, { apply: opts.apply, force: opts.force, onlyImported: opts.onlyImported, keepSource: opts.keepSource, lock: opts.lock, lockTimeoutMs: opts.lockTimeoutMs }));
+  const plans = [planSwitch(ctx, { variants, ids, account: opts.account, ide: opts.ide })];
+  const results = plans.flatMap((plan) => executeSwitch(ctx, plan, { apply: opts.apply, onlyImported: opts.onlyImported, lock: opts.lock, lockTimeoutMs: opts.lockTimeoutMs }));
   const failed = results.filter((r) => r.executed && !r.ok).length + results.filter((r) => r.ok === false && !r.executed && !r.dryRun).length;
   // 与 import 同一口径：--apply 了却一条都没写成 → NOOP(3)。
   // 原来这里返回 0，脚本分不清「切完了」和「一条都没匹配上」。
@@ -928,28 +926,29 @@ function cmdDetect(args, asJson) {
   return EXIT.OK;
 }
 
-const HELP = `session-sync — 通用 n:n coding agent 会话同步
+const HELP = `ai-session-import — 通用 AI coding agent 会话导入
 
 用法:
-  session-sync selftest [--json]                      环境与核心逻辑自检
-  session-sync detect [--json]                        探测本机已安装 agent / 当前宿主
-  session-sync accounts [--into a,b|auto] [--json]     列出各宿主的账号模型与本机实测到的账号（只读）
-  session-sync list [--from a,b|auto] [--since 7d] [--until 2026-10-01]
+  ai-session-import selftest [--json]                      环境与核心逻辑自检
+  ai-session-import detect [--json]                        探测本机已安装 agent / 当前宿主
+  ai-session-import accounts [--into a,b|auto] [--json]     列出各宿主的账号模型与本机实测到的账号（只读）
+  ai-session-import list [--from a,b|auto] [--since 7d] [--until 2026-10-01]
          [--project substr] [--limit N] [--json]      列出源会话（--from 省略 = 全部变体）
-  session-sync show --from <variant> <id> [--json]    查看单个会话（IR）
-  session-sync status [--from a,b|auto] [--into c,d] [--since/--until/--project/--limit/--id]
+  ai-session-import show --from <variant> <id> [--json]    查看单个会话（IR）
+  ai-session-import status [--from a,b|auto] [--into c,d] [--since/--until/--project/--limit/--id]
          [--json]                                     只读预告（--from 省略 = 全部变体）
-  session-sync import [--from a,b|auto] [--into c,d] [--since/--until/--project/--limit/--id]
+  ai-session-import import [--from a,b|auto] [--into c,d] [--since/--until/--project/--limit/--id]
          [--cwd <目录>] [--account <id>] [--placement auto|project|bucket|cwd]
          [--apply] [--dry-run] [--force] [--allow-family-duplicate]
          [--lock-timeout <ms>] [--no-lock] [--json]    导入（--from 省略 = 全部变体；默认 dry-run）
-  session-sync verify --into X <id> [--expect a:id] [--mode create|fork] [--strict]
-  session-sync switch-account --into <variant> --id <会话id,...> --account <目标uid>
-         [--ide <CodeBuddyIDE|VSCode>] [--cwd <目录>] [--keep-source] [--only-imported]
-         [--apply] [--dry-run] [--force] [--no-lock] [--lock-timeout <ms>] [--json]
-                                                    把一条已存在的会话换到另一个账号（按 id 点名，默认 dry-run）
-  session-sync install [--host a,b] [--dry-run] [--force] [--root PATH]
-  session-sync uninstall [--purge]
+  ai-session-import verify --into X <id> [--expect a:id] [--mode create|fork] [--strict]
+  ai-session-import switch-account --into <variant> --id <会话id,...> --account <目标uid>
+         [--ide <CodeBuddyIDE|VSCode>] [--only-imported]
+         [--apply] [--dry-run] [--no-lock] [--lock-timeout <ms>] [--json]
+                                                    同一个 app 内把一条已存在的会话换挂到另一个账号
+                                                    （按 id 点名，默认 dry-run；只 move 不 copy，不改会话历史正文）
+  ai-session-import install [--host a,b] [--dry-run] [--force] [--root PATH]
+  ai-session-import uninstall [--purge]
 
 --into 省略时按环境变量自动探测当前宿主（调用本 skill 的 agent 即目标）。
 --from 省略时默认 = 全部变体（未安装的自动为 0 条）；--from auto = 只取本机已装变体。

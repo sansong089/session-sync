@@ -24,6 +24,7 @@ import {
   parseArgs, pushAssistantItem,
 } from './base.mjs';
 import { decodeStepRow, decodeWorkspaceBlob, uriToPath, toBuf } from './antigravity-proto.mjs';
+import { splitCompactionSegments } from '../text.mjs';
 import { previewTitle } from '../titles.mjs';
 
 // 优先级：Hub 是活库且带摘要表；CLI 次之；IDE/备份只有加密 .pb（这里仍扫一遍以便按 ID 去重时保持顺序）
@@ -250,7 +251,10 @@ function buildProtoEntries(parsed) {
     if (!d) continue;
     if (d.role === 'user') {
       const text = cleanUserInput(d.content);
-      if (text) entries.push({ role: 'user', ts: d.ts, items: [messageItem('user', text, d.ts)] });
+      const items = splitCompactionSegments(text).map((seg) => messageItem('user', seg.text, d.ts, seg.compact));
+      if (items.length) entries.push({ role: 'user', ts: d.ts, items });
+    } else if (d.role === 'checkpoint') {
+      if (String(d.content ?? '').trim()) entries.push({ role: 'user', ts: d.ts, items: [messageItem('user', d.content, d.ts, true)] });
     } else if (d.role === 'assistant') {
       const items = [];
       if (d.thinking) items.push(reasoningItem(d.thinking, d.ts));
@@ -306,6 +310,7 @@ function summarize(parsed, { summary = null, historyEntry = null, file = '' } = 
   let updatedAt = 0;
   let cwd = '';
   let preview = '';
+  let fallbackPreview = '';
   let userMsgs = 0;
   let model = null;
   for (const step of parsed.steps) {
@@ -329,8 +334,19 @@ function summarize(parsed, { summary = null, historyEntry = null, file = '' } = 
     if (d?.role === 'user') {
       const t = cleanUserInput(d.content);
       if (t) {
+        const segs = splitCompactionSegments(t);
+        if (segs.length) {
+          userMsgs++;
+          const real = segs.find((seg) => !seg.compact)?.text;
+          if (!preview && real) preview = real;
+          if (!fallbackPreview) fallbackPreview = segs[0].text;
+        }
+      }
+    } else if (d?.role === 'checkpoint') {
+      const t = String(d.content ?? '').trim();
+      if (t) {
         userMsgs++;
-        if (!preview) preview = t;
+        if (!fallbackPreview) fallbackPreview = t;
       }
     }
   }
@@ -338,7 +354,7 @@ function summarize(parsed, { summary = null, historyEntry = null, file = '' } = 
   if (summaryTime) updatedAt = Math.max(updatedAt, summaryTime);
   const userTime = parseHostTime(summary?.last_user_input_time);
   if (userTime) createdAt = createdAt || userTime;
-  if (!preview) preview = String(summary?.title || summary?.preview || '');
+  if (!preview) preview = fallbackPreview || String(summary?.title || summary?.preview || '');
   if (!preview && historyEntry?.prompts?.length) preview = historyEntry.prompts[0].text;
   if (!cwd) cwd = urisToPath(parsed.workspaceUris);
   if (!cwd && summary?.workspace_uris) {
@@ -376,7 +392,7 @@ export const antigravityReader = {
       }
       const historyEntry = historyByDir.get(found.role).get(found.id);
       const s = summarize(parsed, { summary: summaries.get(found.id), historyEntry, file: found.file });
-      const hasProto = parsed.steps.some((x) => x.decoded?.role === 'user' || x.decoded?.role === 'assistant');
+      const hasProto = parsed.steps.some((x) => x.decoded?.role === 'user' || x.decoded?.role === 'assistant' || x.decoded?.role === 'checkpoint');
       out.push({
         id: found.id,
         variant: 'antigravity',
@@ -415,7 +431,7 @@ export const antigravityReader = {
     if (turns.length === 0) {
       turns.push({ index: 0, role: 'system', items: [noteItem('antigravity: 该会话的 steps 中未提取到可读正文（旧 .pb 为加密格式）')] });
     }
-    const hasProto = parsed.steps.some((x) => x.decoded?.role === 'user' || x.decoded?.role === 'assistant');
+    const hasProto = parsed.steps.some((x) => x.decoded?.role === 'user' || x.decoded?.role === 'assistant' || x.decoded?.role === 'checkpoint');
     const session = makeSession({
       id: String(id),
       variant: 'antigravity',

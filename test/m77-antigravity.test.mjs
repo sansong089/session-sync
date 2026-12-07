@@ -5,13 +5,17 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { makeCtx } from '../src/hosts.mjs';
-import { makeSession, messageItem, reasoningItem, toolCallItem, toolResultItem } from '../src/ir.mjs';
+import { makeCtx, configRoot, skillsDirOf } from '../src/hosts.mjs';
+import { installSkill } from '../src/installer.mjs';
+import { makeSession, messageItem, reasoningItem, toolCallItem, toolResultItem, sessionCoreFingerprints } from '../src/ir.mjs';
+import { verifyImported } from '../src/verify.mjs';
+import { targetSessionId } from '../src/identity.mjs';
 import { antigravityReader } from '../src/readers/antigravity.mjs';
 import { antigravityWriter } from '../src/writers/antigravity.mjs';
 import {
   encodeStep, decodeStepRow, encodeWorkspaceBlob, decodeWorkspaceBlob, workspaceUriOf,
-  STEP_USER, STEP_ASSISTANT, STEP_TOOL,
+  pbDecode, pbVar, pbStr, pbMsg, pbBytes, pbTimestamp, fieldBuf, fieldNum, fieldStr, allBuf,
+  STEP_USER, STEP_ASSISTANT, STEP_TOOL, STEP_CHECKPOINT, STEP_SOURCE_SYSTEM, STEP_STATUS_CLEARED,
 } from '../src/readers/antigravity-proto.mjs';
 
 function tmpRoot(name) {
@@ -66,10 +70,12 @@ function addSummary(sum, id, extra = {}) {
   db.close();
 }
 
-test('antigravity-proto：step 编解码往返', () => {
+test('antigravity-proto：step 编解码往返（纳秒时间戳 / f20.f4 / TextOrScopeItem / CortexStepGeneric）', () => {
+  const ts = 1795161319587;
   const enc = encodeStep({
     type: STEP_ASSISTANT,
-    ts: 1795161319587,
+    ts,
+    stepIndex: 3,
     trajectoryId: 't1',
     cascadeId: 'c1',
     userId: 'u1',
@@ -77,16 +83,45 @@ test('antigravity-proto：step 编解码往返', () => {
     thinking: '思考',
     toolCalls: [{ id: 'call_1', name: 'read_file', input: { Path: 'a.txt' } }],
   });
-  const row = { idx: 0, step_type: 15, metadata: enc.metadata, step_payload: enc.step_payload };
+  const row = { idx: 3, step_type: 15, metadata: enc.metadata, step_payload: enc.step_payload };
   const d = decodeStepRow(row);
   assert.equal(d.type, STEP_ASSISTANT);
   assert.equal(d.role, 'assistant');
+  assert.equal(d.ts, ts);
+  assert.equal(d.trajectoryId, 't1');
+  assert.equal(d.cascadeId, 'c1');
   assert.equal(d.content, '你好');
   assert.equal(d.thinking, '思考');
   assert.equal(d.toolCalls.length, 1);
   assert.equal(d.toolCalls[0].name, 'read_file');
   assert.deepEqual(d.toolCalls[0].input, { Path: 'a.txt' });
-  assert.ok(d.ts > 0);
+
+  const metaF = pbDecode(enc.metadata);
+  const srcInfo = pbDecode(fieldBuf(metaF, 20));
+  assert.equal(fieldStr(srcInfo, 1), 't1');
+  assert.equal(fieldNum(srcInfo, 2), 3);
+  assert.equal(fieldStr(srcInfo, 4), 'c1');
+
+  const uEnc = encodeStep({ type: STEP_USER, ts, stepIndex: 0, trajectoryId: 't1', cascadeId: 'c1', userId: 'u1', content: '问题' });
+  const uPayloadF19 = pbDecode(fieldBuf(pbDecode(uEnc.step_payload), 19));
+  assert.equal(fieldStr(uPayloadF19, 2), '问题');
+  assert.equal(fieldStr(pbDecode(fieldBuf(uPayloadF19, 3)), 1), '问题');
+  assert.equal(decodeStepRow({ idx: 0, step_type: STEP_USER, metadata: uEnc.metadata, step_payload: uEnc.step_payload }).content, '问题');
+
+  const tEnc = encodeStep({
+    type: STEP_TOOL,
+    ts,
+    stepIndex: 4,
+    trajectoryId: 't1',
+    cascadeId: 'c1',
+    userId: 'u1',
+    toolCall: { id: 'call_1', name: 'read_file', input: { Path: 'a.txt' } },
+    toolOutput: 'ok output',
+  });
+  const g140 = pbDecode(fieldBuf(pbDecode(tEnc.step_payload), 140));
+  assert.equal(fieldStr(pbDecode(fieldBuf(g140, 2)), 1), 'ok output');
+  assert.equal(decodeStepRow({ idx: 4, step_type: STEP_TOOL, metadata: tEnc.metadata, step_payload: tEnc.step_payload }).output, 'ok output');
+
   const uri = workspaceUriOf('D:\\00-lk-agent');
   assert.equal(uri, 'file:///d%3A/00-lk-agent');
   assert.deepEqual(decodeWorkspaceBlob(encodeWorkspaceBlob({ uris: [uri], cascadeId: 'c1' })).includes(uri), true);
@@ -183,17 +218,30 @@ test('antigravity writer：create → 正文库 + 侧栏摘要库双写，读回
 
   const db = new DatabaseSync(r.path, { readOnly: true });
   const steps = db.prepare('select idx, step_type from steps order by idx').all();
+  const userVersion = db.prepare('PRAGMA user_version').get().user_version;
+  const journalMode = db.prepare('PRAGMA journal_mode').get().journal_mode;
   db.close();
+  assert.equal(userVersion, 1);
+  assert.equal(journalMode, 'wal');
   assert.deepEqual(steps.map((s) => s.step_type), [STEP_USER, STEP_ASSISTANT, STEP_TOOL, STEP_ASSISTANT, STEP_USER, STEP_ASSISTANT]);
 
   const sum = new DatabaseSync(path.join(root, '.gemini', 'antigravity', 'conversation_summaries.db'), { readOnly: true });
-  const row = sum.prepare('select title, preview, step_count, status, workspace_uris, app_data_dir from conversation_summaries where conversation_id=?').get(id);
+  const row = sum.prepare('select title, preview, step_count, status, workspace_uris, app_data_dir, last_user_input_step_index, raw_summary from conversation_summaries where conversation_id=?').get(id);
   sum.close();
   assert.equal(row.title, '导入的会话');
   assert.equal(row.preview, '改成中文日志');
   assert.equal(row.step_count, 6);
   assert.equal(row.status, 'CASCADE_RUN_STATUS_IDLE');
   assert.equal(row.app_data_dir, 'antigravity');
+  assert.equal(row.last_user_input_step_index, 4);
+  assert.ok(Buffer.isBuffer(row.raw_summary) || row.raw_summary instanceof Uint8Array);
+  const sumProto = pbDecode(Buffer.from(row.raw_summary));
+  assert.equal(fieldStr(sumProto, 1), '导入的会话');
+  assert.equal(fieldNum(sumProto, 2), 6);
+  assert.equal(fieldNum(sumProto, 5), 1);
+  assert.equal(fieldNum(sumProto, 16), 4);
+  assert.equal(fieldNum(sumProto, 22), 4);
+  assert.equal(fieldStr(pbDecode(fieldBuf(sumProto, 15)), 1), '导入的会话');
   assert.match(row.workspace_uris, /d%3A\/00-lk-agent/);
 
   const list = antigravityReader.list(ctx, {});
@@ -251,4 +299,190 @@ test('antigravity writer：target-exists / append / force', () => {
   const db2 = new DatabaseSync(antigravityWriter.targetPath(ctx, session, id).split('#')[0], { readOnly: true });
   assert.equal(db2.prepare('select count(*) c from steps').get().c, 6);
   db2.close();
+});
+
+test('antigravity identity：targetSessionId 产出 36 位带连字符标准 UUID', () => {
+  const tid = targetSessionId('antigravity', { kind: 'session', key: 'workbuddy-cn:2e53e362-3e70-4b74-adc0-97b36307f309' });
+  assert.match(tid, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.equal(tid, targetSessionId('antigravity', { kind: 'session', key: 'workbuddy-cn:2e53e362-3e70-4b74-adc0-97b36307f309' }));
+});
+
+test('antigravity writer：tool_call 后直接接 assistant 文本（无 tool_result）拆步保序', () => {
+  const root = tmpRoot('ag-write-interrupted');
+  seedHub(root);
+  const ctx = ctxFor(root);
+  const id = '44444444-5555-4666-8777-888888888888';
+  const t0 = Date.parse('2026-11-20T01:00:00Z');
+  const s = makeSession({
+    id,
+    variant: 'workbuddy-cn',
+    title: '中断测试',
+    cwd: 'D:\\00-lk-agent',
+    createdAt: t0,
+    updatedAt: t0 + 2000,
+    turns: [
+      { index: 0, role: 'user', startedAt: t0, items: [messageItem('user', '跑命令', t0)] },
+      {
+        index: 1,
+        role: 'assistant',
+        startedAt: t0 + 1000,
+        items: [
+          toolCallItem('call_x', 'run_command', { cmd: 'echo 1' }, t0 + 1000),
+          messageItem('assistant', 'Interrupted by user', t0 + 1500),
+        ],
+      },
+    ],
+  });
+  const r = antigravityWriter.write(ctx, { session: s, targetId: id, mode: 'create' });
+  assert.equal(r.ok, true, r.error);
+  const db = new DatabaseSync(r.path, { readOnly: true });
+  const types = db.prepare('select step_type from steps order by idx').all().map((x) => x.step_type);
+  db.close();
+  assert.deepEqual(types, [STEP_USER, STEP_ASSISTANT, STEP_ASSISTANT]);
+  const back = antigravityReader.read(ctx, id);
+  assert.deepEqual(back.turns[0].items.map((i) => i.kind), ['message', 'tool_call', 'message']);
+  assert.equal(back.turns[0].items[2].text, 'Interrupted by user');
+});
+
+test('antigravity locator：configRoot 落 Hub 根，skillsDir 落 ~/.gemini/config/skills 并正确桥接', () => {
+  const root = tmpRoot('ag-skills');
+  try {
+    const ctx = ctxFor(root);
+    assert.equal(configRoot(ctx, 'antigravity'), path.join(root, '.gemini', 'antigravity'));
+    assert.equal(skillsDirOf(ctx, 'antigravity'), path.join(root, '.gemini', 'config', 'skills'));
+    const res = installSkill(ctx, { hosts: ['antigravity'] });
+    assert.equal(res.ok, true);
+    const bridge = res.actions.find((a) => a.kind === 'bridge' && a.variant === 'antigravity');
+    assert.equal(bridge?.status, 'written');
+    assert.equal(bridge?.path, path.join(root, '.gemini', 'config', 'skills', 'ai-session-import', 'SKILL.md'));
+    assert.equal(fs.existsSync(bridge.path), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('antigravity compaction：纯压缩轮写 STEP_CHECKPOINT(23)，跳过 CLEARED/intentOnly，append 续接检查点链并支持混排', () => {
+  const root = tmpRoot('ag-compaction');
+  try {
+    const { conv, sum } = seedHub(root);
+    const ctx = ctxFor(root);
+    const id = '55555555-6666-4777-8888-999999999999';
+    const t0 = Date.parse('2026-12-01T01:00:00Z');
+
+    // 先验证 reader 对原生 intent_only 与 status=5 (CLEARED) 检查点的跳过语义
+    const nativeId = '66666666-7777-4888-8999-aaaaaaaaaaaa';
+    const intentEnc = encodeStep({ type: STEP_CHECKPOINT, ts: t0 + 100, stepIndex: 1, trajectoryId: 'tj', cascadeId: nativeId, userId: 'u1', sessionSummary: '' });
+    const intentMeta = pbDecode(intentEnc.metadata);
+    assert.equal(fieldNum(intentMeta, 3), STEP_SOURCE_SYSTEM);
+    const intentPayload = Buffer.concat([
+      pbVar(1, STEP_CHECKPOINT), pbVar(4, 3), pbBytes(5, intentEnc.metadata),
+      pbMsg(30, pbStr(4, 'Initial Intent'), pbVar(9, 1), pbVar(12, 1)),
+    ]);
+    const clearedEnc = encodeStep({
+      type: STEP_CHECKPOINT, ts: t0 + 200, stepIndex: 2, trajectoryId: 'tj', cascadeId: nativeId, userId: 'u1',
+      sessionSummary: 'ignored cleared summary', includedStepIndexEnd: 2,
+    });
+    const ndb = new DatabaseSync(path.join(conv, `${nativeId}.db`));
+    ndb.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, has_subtrajectory numeric, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER)');
+    ndb.exec('CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT, trajectory_type INTEGER, source INTEGER)');
+    ndb.exec("CREATE TABLE trajectory_metadata_blob (id TEXT DEFAULT 'main', data BLOB, PRIMARY KEY(id))");
+    ndb.prepare('INSERT INTO trajectory_meta VALUES (?,?,?,?)').run('tj', nativeId, 4, 1);
+    ndb.prepare('INSERT INTO trajectory_metadata_blob (id,data) VALUES (?,?)').run('main', encodeWorkspaceBlob({ uris: ['file:///d%3A/00-lk-agent'], cascadeId: nativeId }));
+    const u0 = encodeStep({ type: STEP_USER, ts: t0, stepIndex: 0, trajectoryId: 'tj', cascadeId: nativeId, userId: 'u1', content: '真实提问' });
+    ndb.prepare('INSERT INTO steps (idx,step_type,status,metadata,step_payload,step_format) VALUES (?,?,?,?,?,?)').run(0, STEP_USER, 3, u0.metadata, u0.step_payload, 0);
+    ndb.prepare('INSERT INTO steps (idx,step_type,status,metadata,step_payload,step_format) VALUES (?,?,?,?,?,?)').run(1, STEP_CHECKPOINT, 3, intentEnc.metadata, intentPayload, 0);
+    ndb.prepare('INSERT INTO steps (idx,step_type,status,metadata,step_payload,step_format) VALUES (?,?,?,?,?,?)').run(2, STEP_CHECKPOINT, STEP_STATUS_CLEARED, clearedEnc.metadata, clearedEnc.step_payload, 0);
+    ndb.close();
+    addSummary(sum, nativeId, { title: '原生检查点过滤', step_count: 3 });
+    const nativeRead = antigravityReader.read(ctx, nativeId);
+    assert.equal(nativeRead.turns.length, 1);
+    assert.equal(nativeRead.turns[0].items[0].text, '真实提问');
+    assert.equal(antigravityReader.list(ctx, {}).find((x) => x.id === nativeId).turns, 1);
+
+    // 写侧：第一轮正常提问 + 第二轮纯压缩摘要 + 第三轮混排（压缩摘要 + 真实问题）
+    const src = makeSession({
+      id: 'wb-src',
+      variant: 'workbuddy-cn',
+      title: '压缩边界测试',
+      cwd: 'D:\\00-lk-agent',
+      createdAt: t0,
+      updatedAt: t0 + 6000,
+      turns: [
+        { index: 0, role: 'user', startedAt: t0, items: [messageItem('user', '第一轮问题', t0), messageItem('assistant', '第一轮回答', t0 + 1000)] },
+        { index: 1, role: 'user', startedAt: t0 + 2000, items: [messageItem('user', '第一段压缩摘要正文', t0 + 2000, true)] },
+        { index: 2, role: 'user', startedAt: t0 + 3000, items: [messageItem('user', '混排摘要', t0 + 3000, true), messageItem('user', '第二轮追问', t0 + 3000), messageItem('assistant', '第二轮回答', t0 + 4000)] },
+      ],
+    });
+    const wr = antigravityWriter.write(ctx, { session: src, targetId: id, mode: 'create' });
+    assert.equal(wr.ok, true, wr.error);
+
+    const db = new DatabaseSync(wr.path, { readOnly: true });
+    const rows = db.prepare('SELECT idx, step_type, status, metadata, step_payload FROM steps ORDER BY idx').all();
+    db.close();
+    assert.deepEqual(rows.map((r) => r.step_type), [STEP_USER, STEP_ASSISTANT, STEP_CHECKPOINT, STEP_USER, STEP_ASSISTANT]);
+
+    // 校验第 1 个 CHECKPOINT 字段
+    const cp0Meta = pbDecode(rows[2].metadata);
+    assert.equal(fieldNum(cp0Meta, 3), STEP_SOURCE_SYSTEM);
+    const cp0 = pbDecode(fieldBuf(pbDecode(rows[2].step_payload), 30));
+    assert.equal(fieldNum(cp0, 1), null, '首个检查点 index=0 按 proto3 省略');
+    assert.equal(fieldStr(cp0, 5), '第一段压缩摘要正文');
+    assert.equal(fieldNum(cp0, 11), null);
+    assert.equal(fieldNum(cp0, 12), 2);
+    assert.equal(fieldNum(cp0, 24), 1);
+    assert.deepEqual(allBuf(cp0, 30).map((b) => fieldStr(pbDecode(b), 1)), ['第一轮问题']);
+
+    // FTS 不应把检查点摘要索引进 user_body；last_user_input_step_index 指向 idx=3（真实 STEP_USER）
+    const sdb = new DatabaseSync(sum, { readOnly: true });
+    const srow = sdb.prepare('SELECT last_user_input_step_index FROM conversation_summaries WHERE conversation_id = ?').get(id);
+    const fts = sdb.prepare('SELECT user_body FROM conversations_fts WHERE conversation_id = ? AND chunk_index = 0').get(id);
+    const ftsMeta = sdb.prepare('SELECT title, workspace, project, step_count FROM conversations_fts WHERE conversation_id = ? AND chunk_index = -1').get(id);
+    sdb.close();
+    assert.equal(srow.last_user_input_step_index, 3);
+    assert.equal(fts.user_body.includes('第一段压缩摘要正文'), false);
+    assert.equal(fts.user_body.includes('第二轮追问'), true);
+    assert.equal(ftsMeta.title, '压缩边界测试');
+    assert.equal(ftsMeta.workspace, '00-lk-agent');
+    assert.equal(ftsMeta.project, '00-lk-agent');
+
+    // 读回 & verifyImported 校验
+    const back = antigravityReader.read(ctx, id);
+    assert.equal(back.turns.length, 3);
+    assert.deepEqual(sessionCoreFingerprints(back), sessionCoreFingerprints(src));
+    assert.equal(back.turns[1].items[0].compact, true);
+    assert.equal(back.turns[1].items[0].text, '第一段压缩摘要正文');
+    assert.deepEqual(
+      back.turns[2].items.filter((i) => i.role === 'user').map((i) => [i.text, Boolean(i.compact)]),
+      [['混排摘要', true], ['第二轮追问', false]],
+    );
+    assert.equal(antigravityReader.list(ctx, {}).find((x) => x.id === id).turns, 3);
+    assert.equal(verifyImported({ readSession: (v, sid) => antigravityReader.read(ctx, sid), variant: 'antigravity', sessionId: id, expectSource: src }).ok, true);
+
+    // append 第二次压缩：checkpoint_index=1, included_step_index_start=2, included_step_index_end=5
+    const extended = {
+      ...src,
+      updatedAt: t0 + 9000,
+      turns: [
+        ...src.turns,
+        { index: 3, role: 'user', startedAt: t0 + 7000, items: [messageItem('user', '第二段压缩摘要正文', t0 + 7000, true), messageItem('assistant', '压缩后答复', t0 + 8000)] },
+      ],
+    };
+    const app = antigravityWriter.write(ctx, { session: extended, targetId: id, mode: 'append', fromTurnIndex: 3 });
+    assert.equal(app.ok, true, app.error);
+    const db2 = new DatabaseSync(wr.path, { readOnly: true });
+    const rows2 = db2.prepare('SELECT idx, step_type, step_payload FROM steps ORDER BY idx').all();
+    db2.close();
+    assert.deepEqual(rows2.map((r) => r.step_type), [STEP_USER, STEP_ASSISTANT, STEP_CHECKPOINT, STEP_USER, STEP_ASSISTANT, STEP_CHECKPOINT, STEP_ASSISTANT]);
+    const cp1 = pbDecode(fieldBuf(pbDecode(rows2[5].step_payload), 30));
+    assert.equal(fieldNum(cp1, 1), 1);
+    assert.equal(fieldNum(cp1, 11), 2);
+    assert.equal(fieldNum(cp1, 12), 5);
+    assert.equal(fieldStr(cp1, 5), '第二段压缩摘要正文');
+    const back2 = antigravityReader.read(ctx, id);
+    assert.equal(back2.turns.length, 4);
+    assert.deepEqual(sessionCoreFingerprints(back2), sessionCoreFingerprints(extended));
+    assert.equal(verifyImported({ readSession: (v, sid) => antigravityReader.read(ctx, sid), variant: 'antigravity', sessionId: id, expectSource: extended, mode: 'append', fromTurnIndex: 3 }).ok, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

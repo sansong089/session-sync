@@ -14,7 +14,7 @@ import { currentAccount } from '../accounts.mjs';
 import { isFile, cmpPath as normPath } from '../util.mjs';
 import { provenanceFromObject, readSidecarProvenance, writeSidecarProvenance } from '../provenance.mjs';
 import { PROVENANCE_LINE_TYPE, threadsDbFile } from '../readers/codex.mjs';
-import { tableColumns } from '../readers/base.mjs';
+import { tableColumns, tableExists } from '../readers/base.mjs';
 import { uuidv7 } from '../util.mjs';
 import { resolveRoot, roleRoots } from '../roots.mjs';
 import { newNodeId, isoOf, dateSegments, readJsonlFile, writeJsonlFile, appendJsonlRebuild, backupIfExists, findExistingByTargetId, writeFileAtomic,
@@ -147,6 +147,62 @@ function applyOwnerScoped(st, key, ownerId, fn) {
  *          + local-projects[projectId]={id,name,rootPaths,createdAt,updatedAt} + project-order
  * @returns {string[]} warnings
  */
+function stripWinLongPrefix(p) {
+  return String(p ?? '').replace(/^\\\\\?\\/, '').replace(/[\\/]+$/, '');
+}
+
+function ensureStateProjectsRow(ctx, { cwd, preferredId = null } = {}) {
+  const dbFile = threadsDbFile(ctx);
+  const cleanDir = stripWinLongPrefix(cwd);
+  if (!dbFile || !isFile(dbFile) || !cleanDir) return null;
+  let db;
+  try {
+    db = new DatabaseSync(dbFile);
+  } catch {
+    return null;
+  }
+  try {
+    db.exec('PRAGMA busy_timeout = 8000');
+    if (!tableExists(db, 'projects') || !tableExists(db, 'project_roots')) return null;
+    const key = normPath(cleanDir);
+    const existing = db.prepare('SELECT project_id, path FROM project_roots').all()
+      .find((r) => normPath(stripWinLongPrefix(r.path)) === key);
+    if (existing?.project_id) return String(existing.project_id);
+    const now = Date.now();
+    let projectId = String(preferredId || uuidv7(now));
+    if (db.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId)) projectId = uuidv7(now);
+    const pos = Number(db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS p FROM projects').get()?.p ?? 0);
+    const name = path.basename(cleanDir) || 'session-sync';
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const ins = insertRowFiltered(db, 'projects', [
+        ['id', projectId],
+        ['name', name],
+        ['metadata', '{}'],
+        ['position', pos],
+        ['created_at_ms', now],
+        ['updated_at_ms', now],
+      ], { ifEmpty: 'skip' });
+      if (ins.ok && ins.inserted) {
+        insertRowFiltered(db, 'project_roots', [
+          ['project_id', projectId],
+          ['position', 0],
+          ['path', cleanDir],
+        ], { verb: 'INSERT OR IGNORE', ifEmpty: 'skip' });
+      }
+      db.exec('COMMIT');
+      return projectId;
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  } catch {
+    return null;
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
+}
+
 function registerThread(ctx, { targetId, scope, cwd, account }) {
   const warnings = [];
   const file = registryPath(ctx);
@@ -173,9 +229,12 @@ function registerThread(ctx, { targetId, scope, cwd, account }) {
   } else {
     st['projectless-thread-ids'] = list.filter((x) => x !== targetId);
     const key = normPath(cwd);
-    let projectId = Object.keys(projects).find((id) => (projects[id]?.rootPaths ?? []).some((r) => normPath(r) === key));
+    const stateProjectId = ensureStateProjectsRow(ctx, { cwd });
+    let projectId = Object.keys(projects).find((id) => (projects[id]?.rootPaths ?? []).some((r) => normPath(r) === key)) || stateProjectId;
     if (!projectId) {
       projectId = uuidv7();
+    }
+    if (!projects[projectId]) {
       const now = Date.now();
       projects[projectId] = {
         id: projectId,
@@ -185,6 +244,7 @@ function registerThread(ctx, { targetId, scope, cwd, account }) {
         updatedAt: now,
       };
     }
+    ensureStateProjectsRow(ctx, { cwd, preferredId: projectId });
     asg[targetId] = { projectKind: 'local', projectId };
     if (!order.includes(projectId)) order.push(projectId);
     st['local-projects'] = projects;
@@ -644,10 +704,12 @@ export const codexWriter = {
   },
 
   /**
-   * 切账号 = 同时翻两处：rollout 首行 session_meta 的 creator_*，与线程库 threads 的两列。
-   * 缺一处就会出现「库对了宿主看不到」或反之（导入路径同样要求两处一起写，见 relocate）。
-   * 注册表 .codex-global-state.json 按安装共享、与账号无关 → 这里**不碰**它，
-   * 免得把一个只改归属的操作顺带改写线程的项目归属。
+   * 切账号 = 换挂载：只改线程库 `threads` 行的两列归属。
+   *
+   * **不碰 rollout 文件**（会话历史正文）：不重写 `session_meta.creator_*`、不解压重压 `.jsonl.zst`。
+   * 归属是「这条会话挂在哪个账号下」的登记，属于索引层；历史正文一个字节都不该因为换账号而变。
+   * 读侧因此改成以 `threads` 行为准（见 readers/codex.mjs 的 threadAccounts）。
+   * 线程库没有这一行 = 没有挂载可换 → 拒绝（mount-row-absent），绝不退回改 rollout。
    */
   switchAccount(ctx, { targetId, account, onlyImported = false } = {}) {
     const warnings = [];
@@ -656,78 +718,78 @@ export const codexWriter = {
       return { ok: false, action: 'refused', error: `account-unusable: 目标账户里没有可用的 id（${JSON.stringify(account ?? null).slice(0, 80)}）；--account <creator_user_id>，org/账户 id 用 <uid>#<account_id> 形式带上` };
     }
     const id = String(targetId);
+    const dbFile = threadsDbFile(ctx);
+    if (!dbFile) {
+      return { ok: false, action: 'refused', error: 'threads-db-absent: 找不到 state_<N>.sqlite —— 归属就登记在这张库的 threads 行里，没有它就没有挂载可换（不改 rollout 历史正文）' };
+    }
     const root = sessionsRoot(ctx);
     const file = root ? findExistingByTargetId(root, id) : null;
-    if (!file) return { ok: false, action: 'not-found', error: `rollout-not-found: 在 ${root ?? '(sessions 根未解析)'} 里找不到 ${id}` };
 
-    const prev = readTargetLines(file);
-    if (!prev.ok) return { ok: false, action: 'refused', error: unreadableTarget(file, prev.reason), path: file };
-    const lines = prev.lines;
-    const meta = lines.find((l) => l.type === 'session_meta');
-    if (!meta?.payload) return { ok: false, action: 'refused', error: 'session_meta-missing: 目标 rollout 没有头行，无法改写归属字段', path: file };
-
-    const before = { creator_user_id: meta.payload.creator_user_id ?? null, creator_account_id: meta.payload.creator_account_id ?? null };
-    const srcId = before.creator_user_id ? String(before.creator_user_id) : null;
-    if (onlyImported && !lines.some((l) => l.type === PROVENANCE_LINE_TYPE || l['session-sync'] || l?.meta?.['session-sync'])) {
-      return { ok: false, action: 'refused', error: 'not-imported-row: 该 rollout 没有 session-sync 标记，--only-imported 下不改宿主原生行', sourceAccount: srcId };
-    }
-    if (srcId === acct.userId && (!acct.accountId || String(before.creator_account_id ?? '') === acct.accountId)) {
-      return { ok: true, action: 'already', sourceAccount: srcId, targetAccount: acct.userId, path: file, warnings };
-    }
-    if (!srcId) warnings.push('source-unattributed: 这条本来就没有 creator_user_id，本次是首次赋归属');
-    else if (!onlyImported) warnings.push(`foreign-switch-authorized: 按点名授权把 ${id} 的 creator 归属从 ${srcId} 改到 ${acct.userId ?? acct.accountId}`);
-
-    const backup = writePreImage(ctx, 'codex', {
-      targetId: id,
-      rollout: file,
-      before,
-    });
-    if (acct.userId) meta.payload.creator_user_id = acct.userId;
-    if (acct.accountId) meta.payload.creator_account_id = acct.accountId;
-    else warnings.push('account-id-missing: 没带 creator_account_id，只改了 creator_user_id（两列在宿主里成对出现）');
-    writeTargetLines(file, lines);
-
-    // 线程库两列：探列后再写，缺列/缺行只告警（宿主这一代的列表谓词尚未取证，不能让它在未取证路径上硬失败）
-    const dbFile = threadsDbFile(ctx);
-    let threadRows = 0;
-    if (dbFile) {
-      try {
-        const db = new DatabaseSync(dbFile);
-        try {
-          db.exec('PRAGMA busy_timeout = 15000');
-          const cols = tableColumns(db, 'threads');
-          const sets = [];
-          if (acct.userId && cols.includes('creator_user_id')) sets.push(['creator_user_id', acct.userId]);
-          if (acct.accountId && cols.includes('creator_account_id')) sets.push(['creator_account_id', acct.accountId]);
-          if (sets.length) {
-            const r = updateRowFiltered(db, 'threads', sets, { id });
-            threadRows = r.changes ?? 0;
-            if (!threadRows) warnings.push('state5-row-absent: 线程库里没有这一行（rollout 与库本就可能不同步），只改了 rollout');
-          } else {
-            warnings.push('state5-columns-absent: 线程库没有 creator_* 列，只改了 rollout');
-          }
-        } finally {
-          db.close();
-        }
-      } catch (err) {
-        warnings.push(`state5-write-failed: ${String(err?.message ?? err)}（rollout 已改，库里两列没改）`);
+    let db;
+    try {
+      db = new DatabaseSync(dbFile);
+      db.exec('PRAGMA busy_timeout = 15000');
+      const cols = tableColumns(db, 'threads');
+      if (!cols.includes('creator_user_id')) {
+        return { ok: false, action: 'refused', error: 'threads-creator-columns-absent: 线程库没有 creator_user_id 列，这一代宿主不按账号登记归属' };
       }
-    } else {
-      warnings.push('threads-db-absent: 找不到 state_<N>.sqlite，只改了 rollout');
-    }
-    warnings.push('state5-host-predicate-unmeasured: 宿主列表是否真的按 creator_* 过滤还没取证（本机 314/356 行为 NULL），这条结论不能当已验证用');
+      const wanted = ['id', 'creator_user_id', 'creator_account_id'].filter((c) => cols.includes(c));
+      const row = db.prepare(`SELECT ${wanted.join(',')} FROM threads WHERE id = ?`).get(id);
+      if (!row) {
+        return { ok: false, action: 'not-found', error: `mount-row-absent: 线程库里没有 ${id} 这一行（rollout 与库本就可能不同步）；没有挂载可换，且不改 rollout 历史正文` };
+      }
+      const before = { creator_user_id: row.creator_user_id ?? null, creator_account_id: row.creator_account_id ?? null };
+      const srcId = before.creator_user_id ? String(before.creator_user_id) : null;
 
-    return {
-      ok: true,
-      action: 'moved',
-      path: file,
-      backup,
-      lines: lines.length,
-      threadRows,
-      sourceAccount: srcId,
-      targetAccount: acct.userId ?? acct.accountId,
-      warnings,
-    };
+      if (onlyImported) {
+        const imported = file
+          ? readTargetLines(file).lines?.some((l) => l.type === PROVENANCE_LINE_TYPE || l['session-sync'] || l?.meta?.['session-sync']) || readSidecarProvenance(file)
+          : readSidecarProvenance(file);
+        if (!imported) {
+          return { ok: false, action: 'refused', error: 'not-imported-row: 该会话没有 session-sync 标记，--only-imported 下不改宿主原生行', sourceAccount: srcId };
+        }
+      }
+      if (srcId === acct.userId && (!acct.accountId || String(before.creator_account_id ?? '') === acct.accountId)) {
+        return { ok: true, action: 'already', sourceAccount: srcId, targetAccount: acct.userId, path: dbFile, warnings };
+      }
+      if (!srcId) warnings.push('source-unattributed: 这条本来就没有 creator_user_id，本次是首次赋归属');
+      else if (!onlyImported) warnings.push(`foreign-switch-authorized: 按点名授权把 ${id} 的 creator 归属从 ${srcId} 改到 ${acct.userId ?? acct.accountId}`);
+
+      const backup = writePreImage(ctx, 'codex', { targetId: id, threadsDb: dbFile, rollout: file, before });
+      const sets = [];
+      if (acct.userId) sets.push(['creator_user_id', acct.userId]);
+      if (acct.accountId && cols.includes('creator_account_id')) sets.push(['creator_account_id', acct.accountId]);
+      else if (!acct.accountId) warnings.push('account-id-missing: 没带 creator_account_id，只改了 creator_user_id（两列在宿主里成对出现）');
+      const r = updateRowFiltered(db, 'threads', sets, { id });
+      if (!r.changes) {
+        return { ok: false, action: 'refused', error: 'retag-verify-failed: UPDATE 没有命中任何行', backup, sourceAccount: srcId, targetAccount: acct.userId, warnings };
+      }
+      const after = db.prepare(`SELECT ${wanted.join(',')} FROM threads WHERE id = ?`).get(id);
+      if (String(after?.creator_user_id ?? '') !== String(acct.userId ?? '')) {
+        return { ok: false, action: 'refused', error: 'retag-verify-failed: 改标后读回的不是目标 uid', backup, sourceAccount: srcId, targetAccount: acct.userId, warnings };
+      }
+      const cur = currentAccount('codex', ctx);
+      if (cur?.id && acct.userId && cur.id !== acct.userId) {
+        warnings.push(`target-not-current-login: 目标 uid 不是本机当前登录账号（当前 ${cur.id}）；要在宿主里登进这个账号才看得见`);
+      }
+      warnings.push('state5-host-predicate-unmeasured: 宿主列表是否真的按 creator_* 过滤还没取证（本机 314/356 行为 NULL），这条结论不能当已验证用');
+      warnings.push('rollout-untouched: 会话历史正文（rollout）一个字节都没改，归属只登记在 threads 行');
+
+      return {
+        ok: true,
+        action: 'retagged',
+        path: dbFile,
+        backup,
+        threadRows: r.changes,
+        sourceAccount: srcId,
+        targetAccount: acct.userId ?? acct.accountId,
+        warnings,
+      };
+    } catch (err) {
+      return { ok: false, action: 'refused', error: `switch-failed: ${err?.message ?? err}` };
+    } finally {
+      try { db?.close(); } catch { /* ignore */ }
+    }
   },
 
   targetPath(ctx, session, targetId) {

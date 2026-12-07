@@ -1,9 +1,9 @@
 ---
-name: session-sync
-description: 在任意 coding agent 之间同步会话历史（n:n）。支持 21 个变体（含 CLI/Desktop/插件/中文版/国际版/OpenCode v1·v2 等多变种），--from 省略时默认取全部变体。把 OpenCode / Claude Code / Codex / CodeBuddy / CodeBuddy IDE·插件 / Pi / Antigravity / WorkBuddy(中/英) / Qoder(中/英) / ZCode / MiMo Code / MiniMax Code / DSH / Freebuff / Cline / Kilo / Roo Code / Cursor / Doubao 的会话导入到另一个 agent，成为其原生可恢复会话。幂等（同会话只导差异）、跨链路去重（同一会话经不同路径到达只保留一份）、round-trip 收敛（自己的会话导回来不会重复）。支持按时间范围、按项目、多来源多目的地批量同步，也支持把一条已有会话换到另一个登录账号（accounts / switch-account，含目标账号没挂载项目时补项目）。触发词：同步会话、导入会话、迁移对话历史、会话历史搬运、把 X 的会话导到 Y、切账号、换账号、会话换归属、切换登录账号、session sync、import sessions、switch account、copy chat history between agents。
+name: ai-session-import
+description: 在任意 coding agent 之间导入会话历史（n:n）。支持 21 个变体（含 CLI/Desktop/插件/中文版/国际版/OpenCode v1·v2 等多变种），--from 省略时默认取全部变体。把 OpenCode / Claude Code / Codex / CodeBuddy / CodeBuddy IDE·插件 / Pi / Antigravity / WorkBuddy(中/英) / Qoder(中/英) / ZCode / MiMo Code / MiniMax Code / DSH / Freebuff / Cline / Kilo / Roo Code / Cursor / Doubao 的会话导入到另一个 agent，成为其原生可恢复会话。幂等（同会话只导差异）、跨链路去重（同一会话经不同路径到达只保留一份）、round-trip 收敛（自己的会话导回来不会重复）。支持按时间范围、按项目、多来源多目的地批量同步，也支持把一条已有会话换到另一个登录账号（accounts / switch-account，含目标账号没挂载项目时补项目）。触发词：ai-session-import、同步会话、导入会话、迁移对话历史、会话历史搬运、把 X 的会话导到 Y、切账号、换账号、会话换归属、切换登录账号、session sync、import sessions、switch account、copy chat history between agents。
 ---
 
-# session-sync — 跨 agent 会话同步
+# ai-session-import — 跨 agent 会话导入
 
 把任意 coding agent 的会话历史，同步成任意另一个 agent 的**原生可恢复会话**。
 调用本 skill 的 agent 默认就是**目标**；也可以显式指定目标。
@@ -14,7 +14,7 @@ CLI（本 skill 的唯一执行入口，零外部依赖）：
 node "{{CLI}}"
 ```
 
-下文所有 `session-sync <子命令>` 都指上面这条命令。
+下文所有 `ai-session-import <子命令>` 都指上面这条命令。
 
 ---
 
@@ -102,20 +102,20 @@ node "{{CLI}}"
 
 ```bash
 # 1) 看清环境：哪些 agent 装了、哪些能读、哪些能写、当前宿主是谁
-session-sync detect
+ai-session-import detect
 
 # 2) 只读预览：每个(源会话 × 目标)将要做什么
-session-sync status --from codex,claude --since 7d
+ai-session-import status --from codex,claude --since 7d
 
 # 3) 确认后落盘（--apply 是关键，漏了就是干跑）
-session-sync import --from codex,claude --since 7d --apply
+ai-session-import import --from codex,claude --since 7d --apply
 
 # 4) 需要时单独复核某个会话
-session-sync verify --into workbuddy-intl <sessionId>
+ai-session-import verify --into workbuddy-intl <sessionId>
 
 # 5) 要把某条会话换到另一个登录账号：先列账号，再按 id 点名（同样是默认 dry-run）
-session-sync accounts --into codebuddy-ide,workbuddy-cn,codex
-session-sync switch-account --into codebuddy-ide --id <会话id> --account <目标uid> --apply
+ai-session-import accounts --into codebuddy-ide,workbuddy-cn,codex
+ai-session-import switch-account --into codebuddy-ide --id <会话id> --account <目标uid> --apply
 ```
 
 **给用户汇报时**：先说 `actions: create N append N skip N`，再列出实际写入的几条（源 → 目标、行数、校验结果）。不要把 skip 的逐条列出来。
@@ -162,14 +162,14 @@ session-sync switch-account --into codebuddy-ide --id <会话id> --account <目�
 
 ```bash
 # ① 找到它：list 的标题列就是会话名（先用 --project / --since 收窄，避免翻全库）
-session-sync list --from codex --project demo-app --since 30d   # 每行带「所属项目」列（宿主项目名；非项目显示「非项目会话」）
+ai-session-import list --from codex --project demo-app --since 30d   # 每行带「所属项目」列（宿主项目名；非项目显示「非项目会话」）
 #   要给模型解析用 --json：sessions[].{variant,id,title}，标题在 title 字段
 
 # ② 核对「要动的就是这条」：正式导入前先干跑，看 create/append/skip 与落点
-session-sync import --from codex --into <目标> --id <上一步的 id> --dry-run
+ai-session-import import --from codex --into <目标> --id <上一步的 id> --dry-run
 
 # ③ 确认后落盘（漏了 --apply 就是干跑）
-session-sync import --from codex --into <目标> --id <id> --apply
+ai-session-import import --from codex --into <目标> --id <id> --apply
 ```
 
 口径与坑：
@@ -198,10 +198,17 @@ session-sync import --from codex --into <目标> --id <id> --apply
 用户要求写入只读目标时：明确说明原因，并给出替代（写到某家可写目标，或只做反向同步）。
 
 - **换账号（`switch-account`）只有 4 个变体可做**：`codebuddy-ide`、`codex`、`workbuddy-cn`、`workbuddy-intl`。
-  判据不是「有没有登录态」（所有国产宿主都有），而是**会话/项目的可见性是否按账号分区**：
-  - `codebuddy-ide` 按**目录**分区（`Data/<user>/<ide>/<uid>/history/<md5(项目路径)>/`，另有 `check-point`/`file-tree`/`plan-task` 三个同坐标平行目录）→ 切换 = 搬正文 + 三个平行目录 + **目标账号没挂载这个项目时按导入同一条路径把 `history/<md5>/index.json` 补出来**（报告里是 `project-created`，dry-run 就预告 `[会补 project]`）
-  - `workbuddy-cn/intl` 按**列**分区（`sessions.user_id`）→ 切换 = 改那一列；项目表按安装共享，不需补
-  - `codex` 按 `threads.creator_user_id/creator_account_id` + rollout 首行 `session_meta` 分区 → 切换两处一起翻；注册表按安装共享
+  判据不是「有没有登录态」（所有国产宿主都有），而是**会话/项目的可见性是否按账号分区**。
+  两条硬口径（用户 2026-12-04 定，写侧与编排层都按它收敛）：
+  1. **一定是同一个 app 内部的事**：`--into` 只接受一个变体（给多个 → `cross-app-refused` 并指路 `import --from a --into b`）；
+     `codebuddy-ide` 的 `--ide` 也不允许把会话挂到另一个 IDE 层（CodeBuddyIDE ↔ VSCode 是两个 app）。a app → b app 是 `import` 的活。
+  2. **纯挂载变化：只 move 不 copy，不改会话历史正文**。账号是目录层的那家会**搬**目录、源侧必须清空（落盘后做 `source-residue` 校验），
+     绝不造出第二份会话；目标账号已有同 id 时无条件 `target-occupied` 拒绝（不复制、不覆盖、不删任何一方）；
+     会话历史正文（CodeBuddy 的会话 `index.json` + `messages/*`、Codex 的 rollout / `.jsonl.zst`）**一个字节都不改**。
+     因此**没有** `--keep-source`、**没有** `--force`、**没有** `--cwd`（换项目不是换账号）。
+  - `codebuddy-ide` 按**目录**分区（`Data/<user>/<ide>/<uid>/history/<md5(项目路径)>/`，另有 `check-point`/`file-tree`/`plan-task` 三个同坐标平行目录）→ 切换 = **搬**正文 + 三个平行目录（源侧清空）+ **目标账号没挂载这个项目时按导入同一条路径把 `history/<md5>/index.json` 补出来**（补的是索引、不是正文；报告里是 `project-created`，dry-run 就预告 `[会补 project]`）。项目坐标沿用源副本那个 `md5(cwd)` 键，不按 cwd 重算、不改写正文里的 `Workspace Folder`。
+  - `workbuddy-cn/intl` 按**列 + 空间表**分区（`sessions.user_id` + 新版 `spaces(user_id, device_id)` / `sessions.space_id`）→ 切换 = 改 `user_id` 并为本地项目会话重绑目标账号的 `space_id`；**目标账号没建过这个项目空间时按宿主 `spaces` + `space_folders` 契约补建**（dry-run 预告 `[会补 project]`），非项目会话与无 `spaces` 表老库只改 `user_id`
+  - `codex` 按 `threads.creator_user_id/creator_account_id` 分区 → 切换 = **只改线程库这两列**（挂载登记）；rollout 历史正文一个字节不动（`.jsonl.zst` 也不解压重压），线程库没有该行 → `mount-row-absent` 拒绝（绝不退回改 rollout）；**读侧归属以 `threads` 行为准**；注册表按安装共享
   - 其余有登录态的（`qoder-cn/intl`、`minimax`、`mimo`、`zcode`、`dsh`、`freebuff`、`codebuddy`、`opencode`、`doubao`）是 `single-account`：本地会话行**不带账号归属**，改它不产生宿主可见的变化 → 命令如实报 `switch-unsupported` + 取证依据 + 替代路径，绝不静默；`claude`/`pi`/`cursor`/`cline`/`kilo`/`roo`/`antigravity` 是 `none`
   - 逐家的依据用 `accounts` 命令现查（表在 `src/accounts.mjs`，`test/m52` 断言每个变体都必须有带路径的结论）
 
@@ -231,7 +238,7 @@ session-sync import --from codex --into <目标> --id <id> --apply
 
 | 层 | 做法 | 效果 |
 | --- | --- | --- |
-| 跨进程锁 | 每个 `(源,目标)` 的写入在 `target:<变体>` 锁内完成（锁文件在系统临时目录，持有者进程死亡或超时自动可抢占） | 多个 session-sync 同时跑，不会互相覆盖 |
+| 跨进程锁 | 每个 `(源,目标)` 的写入在 `target:<变体>` 锁内完成（锁文件在系统临时目录，持有者进程死亡或超时自动可抢占） | 多个 ai-session-import 同时跑，不会互相覆盖 |
 | 写前重校验 | 拿到锁后**重新读目标并重新判定** | 宿主或另一个进程刚写了新内容 → 自动改成 append / skip / fork，不会按旧计划盲写 |
 | 原子写 | JSONL 整文件用 temp+rename；追加用单次 `O_APPEND` 写 + 大小校验重试；SQLite 用 `busy_timeout` + 单事务 | 宿主任何时刻读到的都是完整版本，不会读到半个事件行 |
 
@@ -267,7 +274,7 @@ WorkBuddy 的会话列表读的是 `workbuddy.db` 的 `sessions` 索引表，**�
 | `documents-unvalidated`（warnings/hint） | 这个桶根所在的「文档」目录被重定向过、且新位置没找到宿主自生成的目录——即「说搬走了但没在哪儿找到它」。没写任何文件；给 `--cwd` 指定落点，或确认新位置后用 `--data-root` 点名 |
 | 导入后宿主把它当成项目会话挂到别的项目下 | 落点判据在源侧就错了：核对 `list --json` 的 `scopeReason`。宿主自管根前缀命中优先于一切；确实需要集中看，用 `--placement bucket` |
 | WorkBuddy 导入后列表里没有，但库里确有行 | 宿主列表谓词是 `user_id = 当前登录 uid`。写侧归属**只可能**是显式 `--account` 或目标宿主当前登录（`<root>/storage/skeleton/account-snapshot.json → primary.uid`，唯一出口 `accounts.mjs:currentAccount`），源会话那一行的账号不会被带过来 —— 所以行挂在别的 uid 下只剩两种解释：① 导入之后宿主又换了登录；② 那是宿主自己写的原生行。用 `list --json` 的 `account` 与 `accounts --into workbuddy-cn` 的 `current` 对照即可判定。`import --apply` 的自愈只会把**我们自己写过的行**（正文带 session-sync 标记）改标到当前登录 uid；要改**宿主原生行**或把某条挪去别的账号，用 `switch-account --id` 逐条点名（见下一行），别扩批量自愈 |
-| 一条会话要换到另一个登录账号 | `switch-account --into <变体> --id <会话id> --account <目标uid> --apply`。只有 `codebuddy-ide`/`codex`/`workbuddy-cn`/`workbuddy-intl` 支持；其余变体会回 `switch-unsupported` 并说明为什么改了也没用（`accounts` 命令逐家给依据）。宿主原生行也允许切，但必须点名 id、写前留备份（改列的会落 `<home>/.session-sync/backups/<变体>/switch-*.json` 原值快照）、逐条打 `foreign-switch-authorized`；只想动导入行加 `--only-imported` |
+| 一条会话要换到另一个登录账号 | `switch-account --into <变体> --id <会话id> --account <目标uid> --apply`。只有 `codebuddy-ide`/`codex`/`workbuddy-cn`/`workbuddy-intl` 支持，且**只限同一个 app 内部**（跨 app 用 `import`）；其余变体会回 `switch-unsupported` 并说明为什么改了也没用（`accounts` 命令逐家给依据）。它只做挂载变化：只 move 不 copy、不改会话历史正文。宿主原生行也允许切，但必须点名 id、写前留备份（改列的会落 `<home>/.session-sync/backups/<变体>/switch-*.json` 原值快照）、逐条打 `foreign-switch-authorized`；只想动导入行加 `--only-imported` |
 | `skip(edition-duplicate)` | 同族另一版（`workbuddy-cn` ↔ `workbuddy-intl`）已经有同一来源的会话。两版共享派生 id，所以「写错版本」不报错、只在另一版静默再存一份，事后无从判定哪份是真的 —— 因此默认**中止该条**（报告里有那份的变体/id/路径/轮数）。想接着那一版用就把 `--into` 指过去；确认要在两版各留一份才加 `--allow-family-duplicate`。不是失败，别去「修」它 |
 | 「同步到我这」被拒（`当前宿主没有可用的身份信号`） | 判不出当前宿主时本工具**不猜**：绝不按「最近被改动的是谁」定目标（判错过一次：在豆包里发起的导入被写成 workbuddy-cn 的 320 行，之后每次都选中同一家）。让用户点名 `--into`，或先跑 `detect --trace-entry` 看祖先进程链为什么没命中任何已登记宿主 |
 | `skip(target-archived)` | 目标侧已有同 id 的**归档**会话（如 codex `archived_sessions/`）。D1 只把它当「已存在」：不改写、不搬迁、不重新登记回宿主列表。这不是错误，也不需要处理 |
@@ -280,8 +287,10 @@ WorkBuddy 的会话列表读的是 `workbuddy.db` 的 `sessions` 索引表，**�
 | `warnings` 里有 `relocated:` | 落点变了，既有正文已整份搬到新目录（备份在 `<home>/.session-sync/backups/`，不在宿主扫描根内）。同一会话仍只有一份，属预期行为 |
 | `warnings` 里有 `project-created` / `target-root-derived` | 切账号时目标账号本机没有这个项目（或没开过那个 IDE 的 history 层）。写侧按导入同一条路径补 `history/<md5(项目)>/index.json`，并按源副本形态派生账号目录 —— 这是正常路径，但补出来的目录要宿主真去打开过该项目才有完整侧栏体验，报告里已给出绝对路径供核对 |
 | `warnings` 里有 `host-restart-needed`（codebuddy-ide） | 外部改扩展缓存不会推给宿主 UI：扩展日志出现 `Loaded N conversations from HistoryStorage` 或重启 IDE 才算真正确认可见。别把「库里改完了」当成「宿主列出来了」 |
-| `content-diverged` | 目标账号已有同 id 但内容不同。写侧保留两份、一个字节都不动；确认要用源覆盖目标才加 `--force`（先备份目标再替换）。内容完全相同则收敛成一份并打 `converged` |
-| `warnings` 里有 `state5-host-predicate-unmeasured` | Codex：`threads.creator_*` 是否真的是宿主列表的过滤谓词**尚未取证**（本机 314/356 行为 NULL 就是反证信号）。两处都翻了，但别对用户承诺「一定在宿主里可见」 |
+| `target-occupied`（切账号） | 目标账号里已经有同 id 会话。切账号**只搬挂载、不复制也不覆盖**，所以直接拒绝、两份都留着、一个字节都不动。先决定保留哪一份，删掉另一份再切。没有 `--force`（覆盖会毁掉目标账号那份历史），也没有 `--keep-source`（复制会造出第二份会话） |
+| `cross-app-refused`（切账号） | 一次给了多个 `--into`，或 `codebuddy-ide` 的 `--ide` 指向了另一个 IDE 层（CodeBuddyIDE ↔ VSCode 是两个 app）。切账号一定是同一个 app 内部的事；a app → b app 是 `import` 的活：`ai-session-import import --from a --into b --id <会话id> --apply` |
+| `mount-row-absent`（切账号 · codex） | 线程库里没有这一行（rollout 与库本就可能不同步）→ 没有挂载可换。**绝不退回改 rollout 历史正文**；要换归属先让宿主把这条登记进线程库 |
+| `warnings` 里有 `state5-host-predicate-unmeasured` | Codex：`threads.creator_*` 是否真的是宿主列表的过滤谓词**尚未取证**（本机 314/356 行为 NULL 就是反证信号）。归属只登记在 `threads` 行（`rollout-untouched` 说明正文一个字节没改），但别对用户承诺「一定在宿主里可见」 |
 | `warnings` 里有 `account-root-unmatched` | `import --account <uid>` 指定的账号在本机没有 history 目录（codebuddy-ide）。导入不替用户凭空造账号目录；**本机只有一份账号坐标**时仍写进它并告警（不擅自改道），有多份时见下一行。要换账号用 `switch-account` |
 | 报 `account-ambiguous`（codebuddy-ide） | 本机有**多个账号目录**而这次没给 `--account`。写侧不再按「谁最近被改过」挑账号（活动度只解释在用情况，不决定该写哪儿）——冷账号会被 mtime 挤掉，用户以为导进了 B、实际进了 A。先用 `accounts --into codebuddy-ide` 看 uid，再 `--account <uid>` 点名 |
 | `switch-unsupported` | 该宿主的本地会话行**不带账号归属**（如 qoder 现行 `chat_sessions` 无账号列），改它不产生宿主可见的变化。返回里带取证依据与替代路径（qoder = 跨安装导入），不是 bug，不要去「修」它 |

@@ -1,6 +1,8 @@
 // M51 测试：列分区两家（WorkBuddy / Codex）的切账号
 //
-// WorkBuddy 的账号在 `sessions.user_id` 一列；Codex 在两处（rollout 首行 session_meta + 线程库 threads 两列）。
+// WorkBuddy 的账号在 `sessions.user_id` 一列；Codex 在线程库 `threads` 的两列（creator_user_id / creator_account_id）。
+// 切账号 = 纯挂载变化：只改「这条挂在谁名下」的登记，**不复制、不覆盖、不碰会话历史正文**
+// （Codex 的 rollout / .jsonl.zst 一个字节都不动；读侧归属因此以 threads 行为准）。
 // 这两家真正要守住的是同一条边界：**只动被点名的那一行**，不许把 import 侧 repair() 的批量改标顺手带进来。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -223,35 +225,45 @@ function codexRegistry(root) {
   return file;
 }
 
-test('Codex：rollout 头行与线程库两处一起翻，注册表未知键原样保留', () => {
+test('Codex：只翻线程库两列（挂载登记），rollout 历史正文逐字节不变，注册表未知键原样保留', () => {
   const root = tmpHome('cx-both');
   const file = codexRollout(root, { id: 'th-1', cwd: 'D:/work/demo' });
   const db = codexThreadsDb(root, [{ id: 'th-1', creator_user_id: CODEX_USER, creator_account_id: CODEX_ACCOUNT }]);
   const reg = codexRegistry(root);
   codexAuth(root);
   const otherUser = 'user-otheraccountXXXX';
-  const before = fs.readFileSync(reg, 'utf8');
+  const regBefore = fs.readFileSync(reg, 'utf8');
+  const rolloutBefore = fs.readFileSync(file);
 
   const { results } = run(root, { variant: 'codex', id: 'th-1', account: otherUser });
   assert.equal(results[0].ok, true, JSON.stringify(results[0]));
-  const meta = JSON.parse(fs.readFileSync(file, 'utf8').split('\n')[0]);
-  assert.equal(meta.payload.creator_user_id, otherUser, 'rollout 头行必须跟着翻');
-  assert.equal(codexRow(db, 'th-1').creator_user_id, otherUser, '线程库两列必须一起翻，缺一处就库里对了宿主看不到');
-  assert.equal(fs.readFileSync(reg, 'utf8'), before, '注册表按安装共享、与账号无关 → 切账号不该动它');
+  assert.equal(results[0].action, 'retagged', JSON.stringify(results[0]));
+  assert.equal(codexRow(db, 'th-1').creator_user_id, otherUser, '线程库两列必须翻：归属登记在这里');
+  assert.equal(codexRow(db, 'th-1').creator_account_id, CODEX_ACCOUNT, '目标账号没带 accountId → 只改 user_id 一列，另一列保持原值、不清空（不擅自抹掉宿主登记）');
+  assert.ok((results[0].warnings ?? []).some((w) => /account-id-missing/.test(w)), '两列不成对必须明说：' + JSON.stringify(results[0].warnings));
+  assert.ok(Buffer.compare(rolloutBefore, fs.readFileSync(file)) === 0, 'rollout 历史正文一个字节都不许改（切账号是换挂载，不是改正文）');
+  assert.equal(fs.readFileSync(reg, 'utf8'), regBefore, '注册表按安装共享、与账号无关 → 切账号不该动它');
   assert.ok((results[0].warnings ?? []).some((w) => /state5-host-predicate-unmeasured/.test(w)), '宿主列表谓词未取证，必须如实标注：' + JSON.stringify(results[0].warnings));
+  assert.ok((results[0].warnings ?? []).some((w) => /rollout-untouched/.test(w)), '必须明说正文没动：' + JSON.stringify(results[0].warnings));
   assert.equal(results[0].verify.ok, true, JSON.stringify(results[0].verify));
+  // 读侧归属以 threads 行为准：切完回读必须已经落到目标账号
+  const after = listSessions('codex', ctxFor(root), {}).sessions.find((s) => String(s.id) === 'th-1');
+  assert.equal(after.account?.id, otherUser, '读侧必须以 threads 行为准，否则「只改挂载」后回读还是旧账号');
 });
 
-test('Codex：目标是 .jsonl.zst 时切完仍是合法压缩帧', () => {
+test('Codex：.jsonl.zst 的历史正文不被解压重压，压缩帧逐字节不变', () => {
   const root = tmpHome('cx-zst');
   const file = codexRollout(root, { id: 'th-2', cwd: 'D:/work/demo', zstd: true });
-  codexThreadsDb(root, [{ id: 'th-2', creator_user_id: CODEX_USER, creator_account_id: CODEX_ACCOUNT }]);
+  const db = codexThreadsDb(root, [{ id: 'th-2', creator_user_id: CODEX_USER, creator_account_id: CODEX_ACCOUNT }]);
   codexAuth(root);
+  const before = fs.readFileSync(file);
   const { results } = run(root, { variant: 'codex', id: 'th-2', account: 'user-newzip' });
   assert.equal(results[0].ok, true, JSON.stringify(results[0]));
+  assert.ok(Buffer.compare(before, fs.readFileSync(file)) === 0, '.zst 帧必须原封不动：不为了改归属去解压重压');
+  assert.equal(codexRow(db, 'th-2').creator_user_id, 'user-newzip', '归属只登记在 threads 行');
+  // 帧仍然可解（证明我们没写坏它）
   const decoded = zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8');
-  assert.match(decoded, /"creator_user_id":"user-newzip"/, '整帧重压后内容要读得出来，且归属已改');
-  assert.throws(() => JSON.parse(fs.readFileSync(file, 'utf8').slice(0, 40)), '不能把明文写进 .zst 文件名里');
+  assert.match(decoded, /"creator_user_id":"user-FAKEFAKEFAKEFAKEFAKEFAKES"/, '正文里的原始 creator 保持原样');
 });
 
 test('Codex：--account 只给 user id 时，从本机已知账号里补齐 creator_account_id', () => {
@@ -269,15 +281,16 @@ test('Codex：--account 只给 user id 时，从本机已知账号里补齐 crea
   assert.ok((unknown.results[0].warnings ?? []).some((w) => /account-id-missing/.test(w)), '认不出 accountId 时要说明只改了一列');
 });
 
-test('Codex：线程库没有该行时只告警，rollout 仍算改成功', () => {
+test('Codex：线程库没有该行 = 没有挂载可换 → 拒绝（mount-row-absent），绝不退回改 rollout', () => {
   const root = tmpHome('cx-row-absent');
   const file = codexRollout(root, { id: 'th-4', cwd: 'D:/work/demo' });
   codexThreadsDb(root, [{ id: 'other', creator_user_id: CODEX_USER }]);
   codexAuth(root);
+  const before = fs.readFileSync(file);
   const { results } = run(root, { variant: 'codex', id: 'th-4', account: 'user-x' });
-  assert.equal(results[0].ok, true, JSON.stringify(results[0]));
-  assert.ok((results[0].warnings ?? []).some((w) => /state5-row-absent/.test(w)), JSON.stringify(results[0].warnings));
-  assert.match(fs.readFileSync(file, 'utf8'), /"creator_user_id":"user-x"/);
+  assert.equal(results[0].ok, false, JSON.stringify(results[0]));
+  assert.match(String(results[0].error), /mount-row-absent/, JSON.stringify(results[0]));
+  assert.ok(Buffer.compare(before, fs.readFileSync(file)) === 0, '拒绝时正文一个字节都不许动');
 });
 
 test('Codex：--only-imported 下宿主原生 rollout 拒绝，带标记的放行', () => {

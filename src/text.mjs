@@ -99,3 +99,31 @@ export function compactionSummaryText(text) {
   }
   return t;
 }
+
+const COMPACTION_SEGMENT_RE = /(?:^|(?<=\n\n))(<(cb_summary|conversation_history_summary)>[\s\S]*?<\/\2>)(?=\n\n|$)/g;
+
+/**
+ * 将已清理系统注入后的用户文本拆成普通文本与压缩摘要片段（供混排回读）。
+ * @returns {Array<{text: string, compact: boolean}>}
+ */
+export function splitCompactionSegments(text) {
+  const s = String(text ?? '');
+  if (!s) return [];
+  if (!s.startsWith('<') && compactionInjectionKind(s)) return [{ text: s, compact: true }];
+  const out = [];
+  const pushPlain = (start, end) => {
+    const body = s.slice(start, end).trim();
+    if (!body) return;
+    out.push({ text: body, compact: !body.startsWith('<') && compactionInjectionKind(body) !== null });
+  };
+  let start = 0;
+  for (const match of s.matchAll(COMPACTION_SEGMENT_RE)) {
+    const body = compactionSummaryText(match[0]);
+    if (!body.trim()) continue;
+    pushPlain(start, match.index);
+    out.push({ text: body, compact: true });
+    start = match.index + match[0].length;
+  }
+  pushPlain(start, s.length);
+  return out;
+}

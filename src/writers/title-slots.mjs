@@ -17,8 +17,9 @@
 //   它非空 = 用户在目标宿主里手动改过名 = 源侧改名不该覆盖它（用户的决定优先于源侧）。
 //   真机取证 WorkBuddy：custom_title 列 + 正文 custom-title 行就是这个语义。
 import fs from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { isFile } from '../util.mjs';
+import { isFile, ensureDir, writeFileAtomic } from '../util.mjs';
 import { normalizeTitle, fitTitleFor } from '../titles.mjs';
 import { rewriteFirstJsonlField, writeJsonFilePretty, backupIfExists, readFirstJsonlField, resolveFieldPath, keyWhereOf } from './base.mjs';
 import { tableColumns, dbReadError } from '../readers/base.mjs';
@@ -32,7 +33,88 @@ import { tableColumns, dbReadError } from '../readers/base.mjs';
  *      不知道用户定没定名，必须**按已定名处理**（fail-closed），否则一次锁库就能把用户
  *      自己起的名字覆盖掉（review 2026-11-04 P1）。
  */
+const PBTXT_FIELD_RE = /^[a-zA-Z0-9_]+$/;
+
+function escapePbtxtString(s) {
+  return String(s ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, '\\t');
+}
+
+function unescapePbtxtString(s) {
+  return String(s ?? '').replace(/\\([\\"'nrt])/g, (_, ch) => (
+    ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : ch
+  ));
+}
+
+function parsePbtxtField(raw, field) {
+  if (!PBTXT_FIELD_RE.test(String(field ?? ''))) return { found: false };
+  const re = new RegExp(`(^|[\\s\\r\\n])(${field}:\\s*"((?:[^"\\\\]|\\\\.)*)")`);
+  const m = String(raw ?? '').match(re);
+  if (!m) return { found: false };
+  return {
+    found: true,
+    value: unescapePbtxtString(m[3]),
+    prefixLen: m[1].length,
+    index: m.index + m[1].length,
+    tokenLength: m[2].length,
+  };
+}
+
+export function readPbtxtField(file, field = 'title') {
+  if (!file || !isFile(file)) return { ok: true, found: false, value: null };
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    return { ok: false, reason: `pbtxt-read-failed: ${err?.message ?? err}` };
+  }
+  const parsed = parsePbtxtField(raw, field);
+  return { ok: true, found: parsed.found, value: parsed.found ? parsed.value : null, raw };
+}
+
+export function upsertPbtxtField(file, field, value, { ctx = null, variant = null, createIfMissing = true, onlyIfMissing = false } = {}) {
+  if (!file) return { changed: false, reason: 'pbtxt-file-absent' };
+  const existed = isFile(file);
+  if (!existed && !createIfMissing) return { changed: false, reason: 'pbtxt-file-absent' };
+  let raw = '';
+  if (existed) {
+    try {
+      raw = fs.readFileSync(file, 'utf8');
+    } catch (err) {
+      return { changed: false, reason: `pbtxt-read-failed: ${err?.message ?? err}` };
+    }
+  }
+  const parsed = parsePbtxtField(raw, field);
+  const strVal = String(value ?? '');
+  if (parsed.found) {
+    if (onlyIfMissing && parsed.value.trim()) return { changed: false, reason: 'already-set' };
+    if (parsed.value === strVal) return { changed: false, reason: 'already-equal' };
+  }
+  const token = `${field}:"${escapePbtxtString(strVal)}"`;
+  const next = parsed.found
+    ? `${raw.slice(0, parsed.index)}${token}${raw.slice(parsed.index + parsed.tokenLength)}`
+    : (raw.trim() ? `${token}  ${raw.trimStart()}` : `${token}\n`);
+  try {
+    ensureDir(path.dirname(file));
+    if (existed && variant) backupIfExists(file, ctx, variant);
+    writeFileAtomic(file, next);
+  } catch (err) {
+    return { changed: false, reason: `pbtxt-write-failed: ${err?.message ?? err}` };
+  }
+  return { changed: true };
+}
+
 function readSlotValue(slot, ctx, targetId) {
+  if (slot.kind === 'pbtxt-field') {
+    const file = slot.file?.(ctx, targetId) ?? null;
+    const r = readPbtxtField(file, slot.field ?? 'title');
+    if (!r.ok) return { ok: false, reason: r.reason };
+    return { ok: true, value: r.found ? r.value : null };
+  }
   if (slot.kind === 'db-column') {
     const file = slot.db?.(ctx) ?? null;
     if (!file || !fs.existsSync(file)) return { ok: true, value: null };
@@ -250,6 +332,7 @@ export function applyTitleSlots(ctx, slots, { targetId, title, variant }) {
     try {
       if (slot.kind === 'db-column') r = updateDbColumn(slot, ctx, variant, targetId, newTitle);
       else if (slot.kind === 'json-file') r = updateJsonFile(slot, ctx, variant, targetId, newTitle);
+      else if (slot.kind === 'pbtxt-field') r = upsertPbtxtField(slot.file?.(ctx, targetId) ?? null, slot.field ?? 'title', slotValue(slot, variant, newTitle).value, { ctx, variant, createIfMissing: slot.createIfMissing !== false });
       else r = updateBodyRow(slot, ctx, variant, targetId, newTitle);
     } catch (err) {
       r = { changed: false, reason: `slot-failed: ${err?.message ?? err}` };

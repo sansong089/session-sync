@@ -1,4 +1,4 @@
-# session-sync
+# ai-session-import
 
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522.22-5FA04E)](https://nodejs.org)
 [![Agents](https://img.shields.io/badge/agents-20-6f42c1)](#支持矩阵)
@@ -6,24 +6,20 @@
 
 **把任意 coding agent 的会话历史，带进你想用的 agent 里继续。**
 
-WorkBuddy / Qoder / 任意 agent 里，会话进行到一半免费额度用尽，急死人。怎么办？一句话：「把 WorkBuddy 中的会话 xxx 导进来」，然后在新工具里打开原会话接着聊。
-
-session-sync 把一段会话完整搬到另一个 agent，写成它自己的原生会话。打开就能看到完整上下文，接着问、接着改，跟在这个 agent 里一路聊下来一样。
+WorkBuddy / Qoder / 任意 agent 里畅快的薅这羊毛，会话进行到一半积分没，简直没有比这更让人人难受，抓狂的事情了。本工具就是完美解决这个问题的，只需安装本技能，在目标agent中，说：「把 WorkBuddy 中的会话 xxx 导进来」，然后会话就完美导入进来了。所有聊天历史消息完整保留，无损继续，不需要反代，不需要违规使用账号，不需要发杂操作，完美！！！
 
 - **21 个 agent 变体**：覆盖 CLI、桌面端与 IDE 插件
-- **18 个可写目标**：导过去就是原生会话，在目标界面里直接打开
-- **n:n 同步**：任意来源到任意目标，支持双向与多跳
+- **n:n 读写**：任意来源到任意目标，支持双向与多跳
 - **幂等去重**：同一会话反复导入，目标里始终只有一份
 - **跨链路收敛**：A→B→C 与 A→C 落到同一条 C 会话
-- **运行中导入**：目标 agent 开着也能写
 - **一条命令装成 skill**：装完直接对 agent 说「把 Codex 最近一周的会话同步过来」
 
 ## 适用场景
 
 | 场景 | 做法 |
 | --- | --- |
-| **换一款 agent / 额度用尽** | **把旧工具的会话导进新工具，上下文完整接上；一个 agent 的免费额度用完，切到另一个 agent 接着聊** |
-| 换登录账号 | 把某条会话从旧账号挪到另一个账号（`switch-account`）；目标账号没挂载这个项目时，按导入同一条路径把项目一并补出来 |
+| **额度用尽换工具** | **把旧工具的会话导进新工具，上下文完整接上；一个 agent 的免费额度用完，切到另一个 agent 接着继续** |
+| 换登账号 | 把某条会话从一个账号挪到另一个账号（`switch-account`） |
 
 ## 快速开始
 
@@ -33,17 +29,17 @@ session-sync 把一段会话完整搬到另一个 agent，写成它自己的原�
 # 在仓库根目录执行
 
 # 1) 安装为 skill：共享根 + 自动桥接到本机各 agent
-node bin/session-sync.mjs install
+node bin/ai-session-import.mjs install
 
 # 2) 看看本机装了哪些 agent、哪些可写
-node bin/session-sync.mjs detect
+node bin/ai-session-import.mjs detect
 
 # 3) 浏览与预览
-node bin/session-sync.mjs list --from codex --since 7d
-node bin/session-sync.mjs import --from codex --since 7d            # 默认只预览
+node bin/ai-session-import.mjs list --from codex --since 7d
+node bin/ai-session-import.mjs import --from codex --since 7d            # 默认只预览
 
 # 4) 确认后落盘
-node bin/session-sync.mjs import --from codex --since 7d --apply
+node bin/ai-session-import.mjs import --from codex --since 7d --apply
 ```
 
 `--into` 省略时，目标就是当前所在的 agent；`--from` 省略时，来源覆盖本机全部变体。
@@ -116,31 +112,22 @@ node bin/session-sync.mjs import --from codex --since 7d --apply
 
 - **目标里多出一条原生会话**：标题、轮次、消息、工具调用按目标宿主的格式写入，在它的侧栏里就像自己生成的一样。
 - **按项目归位**：源会话属于哪个项目，导入后仍挂在同名项目下；侧栏里的所属项目取自目标宿主自己的项目名协议。
-- **标题跟着会话走**：导入后的会话标题与源宿主侧栏显示的名字一致。
-- **原始会话保持原样**：写入只发生在目标侧；源侧全程只读。
-- **冲突自动分叉**：目标里的同名会话被本地改过时，新内容会另建一条分支会话，两边都保留。
 
 ## 换账号
 
-有些宿主把会话按登录账号分区：换账号登录后，旧账号名下的会话在当前侧栏里就看不到了。
-`switch-account` 把一条已存在的会话挪到另一个账号，**必须点名会话 id，默认只预览**。
+同一工具中换账号，比如：一个账号积分用完换另一个账号登录继续。
+
+`switch-account` 只做**挂载变化**：把一条已存在的会话从 a 账号挂到 b 账号。两条硬口径：
+
+1. **一定是同一个 app 内部的事。** `--into` 只接受一个变体；CodeBuddy IDE 的 `--ide` 也不允许把会话挂到另一个 IDE 层（CodeBuddyIDE ↔ VSCode 是两个 app）。a app → b app 属于 `import` 的职责。
+2. **只 move 不 copy，不改会话历史正文。** 账号是目录层的那家（CodeBuddy IDE）会**搬**会话目录，源侧必须清空，绝不留下第二份；目标账号已有同 id 时直接拒绝（`target-occupied`），不复制、不覆盖、不删任何一方。会话历史正文（CodeBuddy IDE 的 `index.json` + `messages/*`、Codex 的 rollout / `.jsonl.zst`）一个字节都不动，改的只是「这条挂在谁名下」的登记。
+
+可切的四家：CodeBuddy IDE、WorkBuddy（cn / intl）、Codex。
 
 ```bash
-session-sync accounts --into auto                 # 逐家看：按不按账号分区、本机有哪些账号、登录态在哪
-session-sync switch-account --into codebuddy-ide --id <会话id> --account <目标uid> --apply
+ai-session-import accounts --into auto                 # 逐家看：按不按账号分区、本机有哪些账号、登录态在哪
+ai-session-import switch-account --into codebuddy-ide --id <会话id> --account <目标uid> --apply
 ```
-
-- **CodeBuddy IDE / 插件**：账号分区是目录层的（`Data/<user>/<ide>/<uid>/history/<md5(项目路径)>/`）。
-  两个账号挂载的项目常常不一样，所以切换除了搬正文，还会把 `history`、`check-point`、`file-tree`、`plan-task`
-  四个同坐标目录一起搬，并在目标账号没有这个项目时补出它的工作区索引 —— 与首次导入走的是同一条落点路径。
-- **WorkBuddy 中/英**：账号是 `sessions.user_id` 一列，切换只改那一列；项目表按安装共享，不涉及补项目。
-- **Codex**：账号在 `threads.creator_user_id/creator_account_id` 与 rollout 首行的同名字段，两处一起翻。
-- **其余宿主**（Qoder、MiniMax、MiMo、ZCode、DSH、Freebuff、CodeBuddy CLI、OpenCode）都有登录态，
-  但本地会话行不带账号归属，改它不会让宿主多看见或少看见任何东西 —— 命令会如实回
-  `switch-unsupported` 并附上逐家的取证依据与替代路径，不做静默改写。
-
-改的是宿主里已有的数据，所以：写前一律留备份（改列的还另存原值快照），宿主原生会话也允许切但必须逐条点名并在报告里打审计行；
-只想动本工具导入过的会话，加 `--only-imported`。
 
 ## 设计原则
 

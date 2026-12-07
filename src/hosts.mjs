@@ -53,7 +53,7 @@ export function makeCtx(overrides = {}) {
 }
 
 const p = (...parts) => path.join(...parts);
-const HOME = (c, name) => p(c.home, name);
+const HOME = (c, ...parts) => p(c.home, ...parts);
 
 /**
  * 根的统一声明形态：`{ path, envKey }`。
@@ -115,7 +115,7 @@ export const SHARED_SKILLS_ROOT = (c) => p(c.home, '.agents', 'skills');
  * 本表由 test/m55 双向锁定：列在这里的键必须真的被 VARIANTS 用到，VARIANTS 用到的键必须列在这里。
  *
  *   env = 宿主自己认的官方变量（跟着它走 = 跟着宿主走）
- *   pin = 只有 session-sync 认的钉住变量（宿主本体不认，用户用它来指定自定义落点）
+ *   pin = 只有 ai-session-import 认的钉住变量（宿主本体不认，用户用它来指定自定义落点）
  * 两家都没有的（antigravity / cursor）只能靠探测或 --data-root，不为此发明新变量。
  */
 export const ROOT_ENV_KEYS = {
@@ -336,7 +336,8 @@ export const LOCATOR = {
   opencode: { marker: { kind: 'sqlite-tables', rel: 'opencode.db', any: [['session_v2'], ['session', 'message', 'part']] }, probe: { parents: ['home', 'localAppData', 'appData'], names: ['opencode'], maxDepth: 5 }, root: (c) => rootOf(p(c.xdgData, 'opencode')), skills: { base: 'xdgConfig', rel: ['opencode', 'skill'] }, bucket: { shape: 'shared', root: (c) => c.home } },
   claude: { marker: { kind: 'children', any: [['projects']] }, probe: { parents: ['home', 'documents', 'localAppData', 'programFiles'], names: ['.claude'], maxDepth: 3 }, root: claudeRoot, skills: { base: 'root', rel: ['skills'] }, bucket: { shape: 'none' } },
   pi: { marker: { kind: 'children', any: [['agent', 'sessions']] }, probe: { parents: ['home', 'documents', 'localAppData', 'programFiles'], names: ['.pi'], maxDepth: 3 }, root: piRoot, skills: { base: 'root', rel: ['agent', 'skills'] }, bucket: { shape: 'none' } },
-  antigravity: { marker: { kind: 'children', any: [['conversations']] }, probe: { parents: ['home'], names: ['.gemini'], maxDepth: 3 }, root: (c) => rootOf(HOME(c, '.gemini', 'antigravity')), skills: { base: 'root', rel: ['skills'] }, bucket: { shape: 'none' } },
+  // Hub 运行时数据根是 ~/.gemini/antigravity，而 Antigravity 2.0 全局用户技能在 ~/.gemini/config/skills
+  antigravity: { marker: { kind: 'children', any: [['conversations']] }, probe: { parents: ['home'], names: ['.gemini'], maxDepth: 3 }, root: (c) => rootOf(HOME(c, '.gemini', 'antigravity')), skills: { base: 'home', rel: ['.gemini', 'config', 'skills'] }, bucket: { shape: 'none' } },
   codex: { marker: { kind: 'children', any: [['sessions'], ['archived_sessions']] }, probe: { parents: ['home', 'documents', 'localAppData', 'appData', 'programFiles'], names: ['.codex'], maxDepth: 3 }, root: codexRoot, skills: null, bucket: { shape: 'generated', knownFolder: 'Codex', root: (c) => p(documents(c), 'Codex') }, account: [{ base: 'root', rel: ['auth.json'], note: '当前登录的唯一来源' }] },
   codebuddy: { marker: { kind: 'children', any: [['projects']] }, probe: { parents: ['home', 'documents', 'localAppData', 'appData', 'programFiles'], names: ['.codebuddy'], maxDepth: 3 }, root: codebuddyRoot, skills: { base: 'root', rel: ['skills'] }, bucket: { shape: 'none' }, account: [{ base: 'root', rel: ['inspiration'], kind: 'dir', note: '按 uid 分目录' }] },
   'codebuddy-ide': { marker: { kind: 'descendant-named', name: 'history', maxDepth: 4 }, probe: { parents: ['localAppData', 'appData', 'programFiles'], names: ['CodeBuddyExtension'], maxDepth: 5 }, root: codebuddyExtensionDataRoot, skills: null, bucket: { shape: 'none' } },

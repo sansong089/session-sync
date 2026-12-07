@@ -17,7 +17,7 @@ import { listSessions, readSession } from '../src/readers/index.mjs';
 import { mergeSessions } from '../src/readers/base.mjs';
 import { planImport, executePlan } from '../src/import.mjs';
 
-const BIN = path.join(import.meta.dirname, '..', 'bin', 'session-sync.mjs');
+const BIN = path.join(import.meta.dirname, '..', 'bin', 'ai-session-import.mjs');
 
 function tmpRoot(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `ss-m32-${name}-`));

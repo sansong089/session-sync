@@ -4,24 +4,25 @@
 // protobuf，外面套一层「step 通用壳」，正文按 step_type 落在不同子消息里：
 //
 //   step_payload
-//     f1  step_type        varint   14=用户 / 15=助手 / 21,132=工具回执
-//     f4  status           varint   3=DONE
+//     f1  step_type        varint   14=用户 / 15=助手 / 23=检查点(压缩边界) / 21,132=工具回执
+//     f4  status           varint   3=DONE / 5=CLEARED
 //     f5  metadata         msg      时间戳、trajectory/cascade id（与 steps.metadata 列同字节）
-//     f19 user_payload     msg      f2=正文
+//     f19 user_payload     msg      f2=user_response / f3=TextOrScopeItem{f1:text}
 //     f20 assistant_payload msg     f1=正文 / f3=thinking / f7=tool_call(id,name,args_json)
 //     f21 tool_payload     msg      f4=tool_call（CLI 老形态）
-//     f140 render_info     msg      工具输出的可渲染文本
+//     f30 checkpoint       msg      CortexStepCheckpoint（f1=checkpoint_index, f5=session_summary, f9=intent_only, f11=included_step_index_start, f12=included_step_index_end, f24=render_latest_checkpoint, f30=captured_user_requests）
+//     f140 render_info     msg      CortexStepGeneric{f1:args{f1:k,f2:v}, f2:GenericStepResult{f1:result}}
 //
 // metadata
-//     f1  created_at       msg      f1=秒 / f2=100ns ticks（.NET 时钟粒度）
-//     f3  kind             varint
+//     f1  created_at       msg      f1=秒 / f2=纳秒 (0..999_999_999，google.protobuf.Timestamp)
+//     f3  kind             varint   2=MODEL / 4=USER_EXPLICIT / 5=SYSTEM
 //     f4  tool_call        msg      （step_type=132 时；id/name/args_json）
 //     f12 user_id          string   36 字节 UUID
-//     f20 ids              msg      f1=trajectory_id / f2=cascade_id
+//     f20 ids              msg      f1=trajectory_id / f2=step_index / f3=metadata_index / f4=cascade_id
 //
-// trajectory_metadata_blob（每会话一行，id='main'）
+// trajectory_metadata_blob（每会话一行，id='main'；亦作为 CascadeTrajectorySummary.f17）
 //     f1  workspace        msg      f1/f2=file:// URI
-//     f2  modified_at      msg      时间戳
+//     f2  created_at       msg      时间戳
 //     f3  user_id          string
 //     f6  cascade_id       string
 //     f7  workspace_uri    string   百分号编码形式
@@ -117,6 +118,75 @@ export function pbMsg(f, ...parts) {
   return pbBytes(f, Buffer.concat(parts.filter(Boolean)));
 }
 
+function encodeRawField(entry) {
+  if (entry.w === 0) return pbVar(entry.f, entry.v);
+  if (entry.w === 2) return pbBytes(entry.f, entry.b);
+  if (entry.w === 5 || entry.w === 1) return Buffer.concat([varintBytes((entry.f << 3) | entry.w), entry.b]);
+  return Buffer.alloc(0);
+}
+
+/**
+ * 无损原地补丁 protobuf 字段（未指定的未知字段原样保留原字节），避免重新编码丢失宿主私有字段。
+ */
+export function patchProtoFields(buf, ops) {
+  const decoded = Buffer.isBuffer(buf) || buf instanceof Uint8Array ? pbDecode(Buffer.from(buf)) : [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of decoded) {
+    if (Object.prototype.hasOwnProperty.call(ops, entry.f)) {
+      if (!seen.has(entry.f)) {
+        seen.add(entry.f);
+        const rep = ops[entry.f];
+        if (rep != null) {
+          if (Array.isArray(rep)) out.push(...rep.filter(Boolean));
+          else out.push(rep);
+        }
+      }
+      continue;
+    }
+    out.push(encodeRawField(entry));
+  }
+  for (const [k, rep] of Object.entries(ops)) {
+    const f = Number(k);
+    if (seen.has(f) || rep == null) continue;
+    if (Array.isArray(rep)) out.push(...rep.filter(Boolean));
+    else out.push(rep);
+  }
+  return Buffer.concat(out);
+}
+
+export function patchSummaryProtoTitle(rawBuf, title, { overwriteF1 = true } = {}) {
+  if (!(Buffer.isBuffer(rawBuf) || rawBuf instanceof Uint8Array) || rawBuf.length === 0) return null;
+  const decoded = pbDecode(Buffer.from(rawBuf));
+  const curF15 = decoded.find((x) => x.f === 15 && x.w === 2)?.b ?? null;
+  const nextF15 = patchProtoFields(curF15, { 1: pbStr(1, title) });
+  const ops = { 15: pbBytes(15, nextF15) };
+  const hasF1 = decoded.some((x) => x.f === 1 && x.w === 2 && x.b.length > 0);
+  if (overwriteF1 || !hasF1) ops[1] = pbStr(1, title);
+  return patchProtoFields(rawBuf, ops);
+}
+
+export function patchSummaryProtoLocation(rawBuf, { rawUri = '', pctUri = '', projectId = '' } = {}) {
+  if (!(Buffer.isBuffer(rawBuf) || rawBuf instanceof Uint8Array) || rawBuf.length === 0) return null;
+  const decoded = pbDecode(Buffer.from(rawBuf));
+  const curF17 = decoded.find((x) => x.f === 17 && x.w === 2)?.b ?? null;
+  const nextF17 = patchWorkspaceBlobLocation(curF17, { rawUri, pctUri, projectId });
+  const ops = {
+    9: rawUri ? pbMsg(9, pbStr(1, rawUri), pbStr(2, rawUri)) : null,
+    ...(nextF17 ? { 17: pbBytes(17, nextF17) } : {}),
+  };
+  return patchProtoFields(rawBuf, ops);
+}
+
+export function patchWorkspaceBlobLocation(blobBuf, { rawUri = '', pctUri = '', projectId = '' } = {}) {
+  if (!(Buffer.isBuffer(blobBuf) || blobBuf instanceof Uint8Array) || blobBuf.length === 0) return null;
+  return patchProtoFields(blobBuf, {
+    1: rawUri ? pbMsg(1, pbStr(1, rawUri), pbStr(2, rawUri)) : null,
+    7: pctUri ? pbStr(7, pctUri) : null,
+    18: projectId ? pbStr(18, projectId) : null,
+  });
+}
+
 export const fieldBuf = (fields, f) => {
   const hit = fields.find((x) => x.f === f && x.b);
   return hit ? Buffer.from(hit.b) : null;
@@ -131,21 +201,21 @@ export const fieldNum = (fields, f) => {
 };
 export const allBuf = (fields, f) => fields.filter((x) => x.f === f && x.b).map((x) => Buffer.from(x.b));
 
-// f1=秒 + f2=100ns ticks（实测 Antigravity 用 .NET 时钟粒度，不是纳秒）
+// f1=秒 + f2=纳秒 (0..999_999_999，标准 google.protobuf.Timestamp)
 export function pbTimeMs(buf) {
   if (!buf) return 0;
   const f = pbDecode(buf);
   const sec = fieldNum(f, 1);
   if (sec == null) return 0;
-  const ticks = fieldNum(f, 2) ?? 0;
-  return sec * 1000 + Math.floor(ticks / 10000);
+  const nanos = fieldNum(f, 2) ?? 0;
+  return sec * 1000 + Math.floor(nanos / 1000000);
 }
-/** 时间戳**消息体**（不含外层 field tag）：{f1: 秒, f2: 100ns ticks} */
+/** 时间戳**消息体**（不含外层 field tag）：{f1: 秒, f2: 纳秒} */
 export function pbTimestamp(ms) {
-  const t = Number(ms) || Date.now();
+  const t = Math.floor(Number(ms) || Date.now());
   const sec = Math.floor(t / 1000);
-  const ticks = (t - sec * 1000) * 10000;
-  return Buffer.concat([pbVar(1, sec), pbVar(2, ticks)]);
+  const nanos = (t - sec * 1000) * 1000000;
+  return Buffer.concat([pbVar(1, sec), pbVar(2, nanos)]);
 }
 
 export function toBuf(v) {
@@ -174,6 +244,10 @@ export const STEP_USER = 14;
 export const STEP_ASSISTANT = 15;
 export const STEP_TOOL = 132;
 export const STEP_TOOL_LEGACY = 21;
+export const STEP_CHECKPOINT = 23;
+export const STEP_SOURCE_SYSTEM = 5;
+export const STEP_STATUS_DONE = 3;
+export const STEP_STATUS_CLEARED = 5;
 
 function decodeToolCall(buf) {
   if (!buf) return null;
@@ -190,12 +264,75 @@ function decodeToolCall(buf) {
   return { id: id || null, name: name || 'tool', input: args };
 }
 
+function isCompleteProtobuf(buf) {
+  let i = 0;
+  let count = 0;
+  while (i < buf.length) {
+    let key;
+    try {
+      [key, i] = readVarint(buf, i);
+    } catch {
+      return false;
+    }
+    const f = Number(key >> 3n);
+    const w = Number(key & 7n);
+    if (!f) return false;
+    if (w === 0) {
+      try {
+        [, i] = readVarint(buf, i);
+      } catch {
+        return false;
+      }
+    } else if (w === 2) {
+      let n;
+      try {
+        [n, i] = readVarint(buf, i);
+      } catch {
+        return false;
+      }
+      n = Number(n);
+      if (n < 0 || i + n > buf.length) return false;
+      i += n;
+    } else if (w === 5) {
+      if (i + 4 > buf.length) return false;
+      i += 4;
+    } else if (w === 1) {
+      if (i + 8 > buf.length) return false;
+      i += 8;
+    } else {
+      return false;
+    }
+    count++;
+  }
+  return count > 0;
+}
+
+function decodeGenericOutput(buf) {
+  if (isCompleteProtobuf(buf)) {
+    const f = pbDecode(buf);
+    const resBuf = fieldBuf(f, 2);
+    if (resBuf && isCompleteProtobuf(resBuf)) {
+      const text = fieldStr(pbDecode(resBuf), 1);
+      if (text) return text.replace(/\0/g, '').trim();
+    }
+    if (resBuf || fieldBuf(f, 1)) return '';
+  }
+  return buf.toString('utf8').replace(/\0/g, '').trim();
+}
+
+function rawWorkspaceUri(uri) {
+  return String(uri || '').replace(/^(file:\/\/\/[a-z])%3A/i, '$1:');
+}
+
 /** 把一行 steps 解成 {type, ts, role, content, thinking, toolCalls, output}（读侧用） */
 export function decodeStepRow(row) {
   const payload = toBuf(row.step_payload ?? row.metadata);
   if (!payload) return null;
   const fs = pbDecode(payload);
   const type = fieldNum(fs, 1) ?? Number(row.step_type) ?? 0;
+  const rowStatus = row.status != null ? Number(row.status) : null;
+  const payloadStatus = fieldNum(fs, 4);
+  const status = rowStatus != null && rowStatus !== 0 ? rowStatus : (payloadStatus ?? 0);
   const metaBuf = fieldBuf(fs, 5) ?? toBuf(row.metadata);
   const meta = metaBuf ? pbDecode(metaBuf) : [];
   const ts = pbTimeMs(fieldBuf(meta, 1));
@@ -205,13 +342,21 @@ export function decodeStepRow(row) {
   if (ids) {
     const fi = pbDecode(ids);
     out.trajectoryId = fieldStr(fi, 1);
-    out.cascadeId = fieldStr(fi, 2);
+    out.cascadeId = fieldStr(fi, 4) || fieldStr(fi, 2);
   }
 
   if (type === STEP_USER) {
     const u = pbDecode(fieldBuf(fs, 19) ?? Buffer.alloc(0));
     out.role = 'user';
-    out.content = fieldStr(u, 2) || fieldStr(u, 3);
+    let txt = fieldStr(u, 2);
+    if (!txt) {
+      const itemBuf = fieldBuf(u, 3);
+      if (itemBuf) {
+        if (isCompleteProtobuf(itemBuf)) txt = fieldStr(pbDecode(itemBuf), 1) || itemBuf.toString('utf8');
+        else txt = itemBuf.toString('utf8');
+      }
+    }
+    out.content = txt;
   } else if (type === STEP_ASSISTANT) {
     const a = pbDecode(fieldBuf(fs, 20) ?? Buffer.alloc(0));
     out.role = 'assistant';
@@ -225,7 +370,29 @@ export function decodeStepRow(row) {
     const tc = decodeToolCall(fieldBuf(meta, 4) ?? fieldBuf(fs, 21) ?? fieldBuf(fs, 4));
     if (tc) out.toolCalls.push(tc);
     const render = fieldBuf(fs, 140);
-    if (render) out.output = render.toString('utf8').replace(/\0/g, '').trim();
+    if (render) out.output = decodeGenericOutput(render);
+  } else if (type === STEP_CHECKPOINT) {
+    const cpBuf = fieldBuf(fs, 30);
+    if (cpBuf) {
+      const cp = pbDecode(cpBuf);
+      const checkpointIndex = fieldNum(cp, 1) ?? 0;
+      const intentOnly = Boolean(fieldNum(cp, 9));
+      const includedStepIndexStart = fieldNum(cp, 11) ?? 0;
+      const includedStepIndexEnd = fieldNum(cp, 12) ?? 0;
+      const sessionSummary = fieldStr(cp, 5);
+      out.checkpoint = {
+        status,
+        checkpointIndex,
+        intentOnly,
+        includedStepIndexStart,
+        includedStepIndexEnd,
+        sessionSummary,
+      };
+      if (status !== STEP_STATUS_CLEARED && payloadStatus !== STEP_STATUS_CLEARED && !intentOnly && sessionSummary.trim()) {
+        out.role = 'checkpoint';
+        out.content = sessionSummary;
+      }
+    }
   }
   return out;
 }
@@ -272,22 +439,26 @@ export function uriToPath(uri) {
  */
 export function encodeStep(o) {
   const ts = Number(o.ts) || Date.now();
+  const srcInfo = [pbStr(1, o.trajectoryId || '')];
+  if (Number(o.stepIndex) > 0) srcInfo.push(pbVar(2, Number(o.stepIndex)));
+  srcInfo.push(pbStr(4, o.cascadeId || ''));
+  const source = o.type === STEP_USER ? 4 : o.type === STEP_CHECKPOINT ? STEP_SOURCE_SYSTEM : 2;
   const metaParts = [
     pbMsg(1, pbTimestamp(ts)),
-    pbVar(3, o.type === STEP_USER ? 4 : 2),
+    pbVar(3, source),
     pbStr(12, o.userId || 'session-sync-user'),
-    pbMsg(20, pbStr(1, o.trajectoryId || ''), pbStr(2, o.cascadeId || '')),
+    pbMsg(20, ...srcInfo),
   ];
   if (o.type === STEP_TOOL && o.toolCall) {
     const tc = o.toolCall;
     metaParts.push(pbMsg(4, pbStr(1, tc.id || ''), pbStr(2, tc.name || 'tool'), pbStr(3, JSON.stringify(tc.input ?? null))));
   }
   const metadata = Buffer.concat(metaParts);
-  const parts = [pbVar(1, o.type), pbVar(4, 3), pbBytes(5, metadata)];
+  const parts = [pbVar(1, o.type), pbVar(4, STEP_STATUS_DONE), pbBytes(5, metadata)];
 
   if (o.type === STEP_USER) {
     const text = String(o.content ?? '');
-    parts.push(pbMsg(19, pbStr(2, text), pbStr(3, text)));
+    parts.push(pbMsg(19, pbStr(2, text), pbMsg(3, pbStr(1, text))));
   } else if (o.type === STEP_ASSISTANT) {
     const a = [];
     if (o.content) a.push(pbStr(1, String(o.content)));
@@ -297,21 +468,79 @@ export function encodeStep(o) {
     }
     parts.push(pbMsg(20, ...a));
   } else if (o.type === STEP_TOOL) {
-    if (o.toolOutput) parts.push(pbStr(140, String(o.toolOutput)));
+    const genParts = [];
+    const input = o.toolCall?.input;
+    if (input && typeof input === 'object' && !Array.isArray(input)) {
+      for (const [k, v] of Object.entries(input)) {
+        if (v == null) continue;
+        genParts.push(pbMsg(1, pbStr(1, k), pbStr(2, typeof v === 'string' ? v : JSON.stringify(v))));
+      }
+    }
+    if (o.toolOutput) genParts.push(pbMsg(2, pbStr(1, String(o.toolOutput))));
+    if (genParts.length) parts.push(pbMsg(140, ...genParts));
+  } else if (o.type === STEP_CHECKPOINT) {
+    const cpParts = [];
+    if (Number(o.checkpointIndex) > 0) cpParts.push(pbVar(1, Number(o.checkpointIndex)));
+    const summary = String(o.sessionSummary ?? o.content ?? '');
+    if (summary) cpParts.push(pbStr(5, summary));
+    if (Number(o.includedStepIndexStart) > 0) cpParts.push(pbVar(11, Number(o.includedStepIndexStart)));
+    if (Number(o.includedStepIndexEnd) > 0) cpParts.push(pbVar(12, Number(o.includedStepIndexEnd)));
+    cpParts.push(pbVar(24, 1));
+    for (const req of (o.capturedUserRequests ?? []).slice(-10)) {
+      const t = String(req ?? '');
+      if (t.trim()) cpParts.push(pbMsg(30, pbStr(1, t)));
+    }
+    parts.push(pbMsg(30, ...cpParts));
   }
   return { metadata, step_payload: Buffer.concat(parts) };
 }
 
-/** 造 trajectory_metadata_blob 的 'main' 行 */
+/** 造 trajectory_metadata_blob 的 'main' 行（兼用作 CascadeTrajectorySummary.f17） */
 export function encodeWorkspaceBlob({ uris = [], cascadeId = '', projectId = '', userId = '', ts = Date.now() } = {}) {
   const list = (uris || []).filter(Boolean);
   const primary = list[0] || '';
-  const wmsg = pbMsg(1, pbStr(1, primary), pbStr(2, primary));
+  const folderUri = rawWorkspaceUri(primary);
+  const wmsg = pbMsg(1, pbStr(1, folderUri), pbStr(2, folderUri));
   const parts = [wmsg, pbMsg(2, pbTimestamp(ts))];
   if (userId) parts.push(pbStr(3, userId));
   if (cascadeId) parts.push(pbStr(6, cascadeId));
   if (primary) parts.push(pbStr(7, primary));
   if (projectId) parts.push(pbStr(18, projectId));
+  return Buffer.concat(parts);
+}
+
+/** 造 conversation_summaries.raw_summary 的 CascadeTrajectorySummary protobuf */
+export function encodeSummaryProto({
+  title = '',
+  stepCount = 0,
+  createdAt = Date.now(),
+  updatedAt = Date.now(),
+  lastUserInputTime = updatedAt,
+  lastUserInputStepIndex = -1,
+  trajectoryId = '',
+  cascadeId = '',
+  projectId = '',
+  userId = '',
+  uris = [],
+  status = 1,
+} = {}) {
+  const list = (uris || []).filter(Boolean);
+  const primary = list[0] || '';
+  const folderUri = rawWorkspaceUri(primary);
+  const trajMeta = encodeWorkspaceBlob({ uris: list, cascadeId, projectId, userId, ts: createdAt });
+  const parts = [];
+  if (title) parts.push(pbStr(1, title));
+  if (Number(stepCount) > 0) parts.push(pbVar(2, Number(stepCount)));
+  parts.push(pbMsg(3, pbTimestamp(updatedAt)));
+  if (trajectoryId) parts.push(pbStr(4, trajectoryId));
+  parts.push(pbVar(5, Number(status) || 1));
+  parts.push(pbMsg(7, pbTimestamp(createdAt)));
+  if (folderUri) parts.push(pbMsg(9, pbStr(1, folderUri), pbStr(2, folderUri)));
+  parts.push(pbMsg(10, pbTimestamp(lastUserInputTime)));
+  parts.push(pbMsg(15, ...(title ? [pbStr(1, title)] : []), pbMsg(7, pbTimestamp(updatedAt))));
+  if (Number(lastUserInputStepIndex) >= 0) parts.push(pbVar(16, Number(lastUserInputStepIndex)));
+  parts.push(pbBytes(17, trajMeta));
+  parts.push(pbVar(22, 4));
   return Buffer.concat(parts);
 }
 

@@ -1,5 +1,12 @@
 // switch.mjs — 把一条已存在的会话换到另一个账号（按 id 点名，独立于导入编排）
 //
+// 语义（用户 2026-12-04 定的两条硬口径，代码必须照它收敛）：
+//   1. 切账号**一定是同一个 app 内部的事**：a app → b app 是 import 的活，这里一律不做。
+//      所以 --into 只接受一个变体，codebuddy-ide 的 --ide 也不允许把会话挂到另一个 IDE 层。
+//   2. 切账号是**挂载变化**：a 账号的会话挂到 b 账号。可能需要移动文件（账号是目录层的那家），
+//      但只 move 不 copy —— 绝不能造出两份会话；同时**不修改会话历史文件**（正文一个字节都不动），
+//      改的只是「这条挂在谁名下」的登记（列 / 目录坐标 / 工作区索引）。
+//
 // 为什么不挂在 import 的 skip 自愈上：那条路径的触发条件是「落点目录变了」（import.mjs 里只比 cmpPath），
 // 账号变了而内容/目录没变时它判 skip；在那里加「账号也触发」会一次改动 18 个 writer 的行为，
 // 还会把「导入」与「改归属」两件事的授权口径混在一起。这里复用同一批原语（writer / lock / reader 回读），
@@ -22,8 +29,26 @@ function targetAccountOf(variant, raw, known = []) {
 
 /**
  * 计划阶段（只读）。不可切的宿主在这里就给出**带证据的原因**，不留「静默没干活」的解读空间。
+ * 跨 app（--into 给了多个变体）在这里就拒绝：一个 id 只属于一个 app，挂到另一个 app 是 import。
  */
-export function planSwitch(ctx, { variant, ids = [], account = null, ide = null, cwd = null } = {}) {
+export function planSwitch(ctx, { variant, variants = null, ids = [], account = null, ide = null } = {}) {
+  const list = variants ?? (variant ? [variant] : []);
+  if (list.length > 1) {
+    return {
+      variant: list.join(','),
+      accountModel: null,
+      evidence: null,
+      fields: null,
+      projectScoped: false,
+      hint: null,
+      supported: false,
+      targetAccount: account ? String(account) : null,
+      items: [],
+      notes: [],
+      fatal: `cross-app-refused: switch-account 一次只作用于同一个 app（给了 ${list.join(', ')}）。a app → b app 是 import 的活：ai-session-import import --from ${list[0]} --into ${list[1]} --id <会话id> --apply`,
+    };
+  }
+  variant = list[0];
   const model = accountModelOf(variant);
   const target = accountIdOf(account ? { id: account } : null) ?? (account ? String(account) : null);
   const plan = {
@@ -35,6 +60,8 @@ export function planSwitch(ctx, { variant, ids = [], account = null, ide = null,
     hint: model.hint ?? null,
     supported: model.kind === PARTITION,
     targetAccount: target,
+    // ide 记进计划：执行期必须按同一个 app 校验再判一次，否则 apply 会绕过跨 IDE 层拒绝
+    ide: ide ?? null,
     items: [],
     notes: [],
   };
@@ -88,7 +115,7 @@ export function planSwitch(ctx, { variant, ids = [], account = null, ide = null,
     };
     if (!s) {
       item.action = 'error';
-      item.error = 'not-found: 该变体的列表里没有这条会话（id 写错 / 被过滤条件挡掉 / 宿主已删除）';
+      item.error = 'not-found: 该变体的列表里没有这条会话（id 写错 / 被过滤条件挡掉 / 宿主已删除）；换 app 请用 import';
       plan.items.push(item);
       continue;
     }
@@ -100,11 +127,10 @@ export function planSwitch(ctx, { variant, ids = [], account = null, ide = null,
     }
     if (typeof writer.switchPreview === 'function') {
       try {
-        const pv = writer.switchPreview(ctx, { targetId: id, account: accountTarget, ide, directory: cwd });
+        const pv = writer.switchPreview(ctx, { targetId: id, account: accountTarget, ide });
         if (pv.ok) {
           item.action = pv.action === 'already' ? 'already' : 'switch';
           item.projectCreated = pv.projectCreated ?? null;
-          item.directory = pv.directory ?? item.cwd;
           item.fromAccount = pv.sourceAccount ?? item.fromAccount;
           item.warnings.push(...(pv.warnings ?? []));
         } else {
@@ -125,8 +151,11 @@ export function planSwitch(ctx, { variant, ids = [], account = null, ide = null,
 /**
  * 执行阶段。apply=false 时只回计划（dry-run）。
  * 每个变体一次锁（`target:<变体>`），与导入共用同一把锁，避免两边同时改同一宿主。
+ *
+ * 不接受 keepSource / force：切账号只搬挂载 —— 复制会造出第二份会话，覆盖会毁掉目标账号那份历史，
+ * 两者都不是「换挂载」。目标账号已有同 id 时写侧直接拒绝（target-occupied）。
  */
-export function executeSwitch(ctx, plan, { apply = false, force = false, onlyImported = false, keepSource = false, lock = true, lockTimeoutMs = 30000 } = {}) {
+export function executeSwitch(ctx, plan, { apply = false, onlyImported = false, lock = true, lockTimeoutMs = 30000 } = {}) {
   if (plan.fatal) return [{ variant: plan.variant, fatal: true, executed: false, ok: false, error: plan.fatal }];
   if (!apply) {
     return plan.items.map((p) => ({ ...p, executed: false, dryRun: true }));
@@ -149,11 +178,12 @@ export function executeSwitch(ctx, plan, { apply = false, force = false, onlyImp
         results.push({ ...p, executed: false, ok: true });
         continue;
       }
-      // 计划期的 refused 只是「预告」：真正能不能过（比如给了 --force 覆盖分叉副本）由写侧在同一条解析里判，
-      // 否则 dry-run 的拒绝会被烤进计划里，--force 也传不进去。
+      // 计划期的 refused 只是「预告」；真正能不能过由写侧在同一条解析里再判一次，
+      // 否则 dry-run 的拒绝会被烤进计划里，锁内的实况变化也传不进去。
+      // 但 ide 必须原样带进去：同 app 校验是硬口径，apply 期不能因为参数没透传就放行跨 IDE 层。
       let res;
       try {
-        res = writer.switchAccount(ctx, { targetId: p.id, account, directory: p.directory ?? null, force, onlyImported, keepSource });
+        res = writer.switchAccount(ctx, { targetId: p.id, account, ide: plan.ide ?? null, onlyImported });
       } catch (err) {
         results.push({ ...p, executed: true, ok: false, error: String(err?.message ?? err) });
         continue;
@@ -166,14 +196,24 @@ export function executeSwitch(ctx, plan, { apply = false, force = false, onlyImp
       // 回读校验：归属必须真的变成目标账号（dry-run 说的和落盘做的同一口径）
       const after = listSessions(plan.variant, ctx, {}).sessions?.find((s) => String(s.id) === p.id);
       const landed = after?.account?.id ?? after?.account ?? null;
-      const verified = plan.projectScoped ? res.action === 'moved' || res.action === 'already' : String(landed ?? '') === String(account.id);
+      const accountVerified = res.action === 'moved' || (res.action === 'already' && plan.projectScoped && res.spaceVerified === undefined)
+        ? true
+        : String(landed ?? '') === String(account.id);
+      const verified = accountVerified && res.spaceVerified !== false;
       results.push({
         ...p,
         ...res,
         executed: true,
         ok: true,
         warnings,
-        verify: { ok: verified, from: p.fromAccount, to: account.id, readBack: landed, copies: after?.copies?.length ?? null },
+        verify: {
+          ok: verified,
+          from: p.fromAccount,
+          to: account.id,
+          readBack: landed,
+          copies: after?.copies?.length ?? null,
+          ...(res.spaceId !== undefined ? { spaceId: res.spaceId } : {}),
+        },
       });
     }
   } finally {

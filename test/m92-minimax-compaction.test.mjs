@@ -286,7 +286,7 @@ test('empty or damaged active history without a catalog remains a source read er
     assert.deepEqual(result.errors, [{ variant: 'minimax', id: mmId, phase: 'read-source', error: 'active-history-boundary-missing' }]);
     assert.equal(plan('workbuddy-cn', 'minimax', id).pairs[0].reason, 'target-unreadable');
   }
-  const args = [path.join(import.meta.dirname, '..', 'bin', 'session-sync.mjs'), 'status', '--from', 'minimax', '--into', 'codex', '--id', mmId];
+  const args = [path.join(import.meta.dirname, '..', 'bin', 'ai-session-import.mjs'), 'status', '--from', 'minimax', '--into', 'codex', '--id', mmId];
   const options = { env: sandboxEnv(ctx.home, { MINIMAX_HOME: ctx.env.MINIMAX_HOME, APPDATA: ctx.appData, LOCALAPPDATA: ctx.localAppData }), encoding: 'utf8' };
   const json = spawnSync(process.execPath, [...args, '--json'], options);
   assert.equal(json.status, 1, json.stdout + json.stderr);

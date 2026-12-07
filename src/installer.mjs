@@ -10,7 +10,9 @@ import { detectInstalled } from './roots.mjs';
 import { resolveRoot } from './roots.mjs';
 import { ensureDir, isFile } from './util.mjs';
 
-export const SKILL_NAME = 'session-sync';
+// 品牌名/安装目录名。注意：这不是协议标识 —— provenance 标记、备份目录、
+// UUID 命名空间等仍固定用 session-sync，改名不会让已有会话被判成新会话。
+export const SKILL_NAME = 'ai-session-import';
 export const CLI_PLACEHOLDER = '{{CLI}}';
 
 const COPY_ENTRIES = ['SKILL.md', 'bin', 'src', 'references', 'package.json', 'README.md'];
@@ -26,7 +28,7 @@ export function sharedSkillDir(ctx, rootOverride) {
 }
 
 function cliPathIn(skillDir) {
-  return path.join(skillDir, 'bin', 'session-sync.mjs').replace(/\\/g, '/');
+  return path.join(skillDir, 'bin', 'ai-session-import.mjs').replace(/\\/g, '/');
 }
 
 function renderSkillMd(template, cliPath) {
@@ -49,7 +51,7 @@ function copyTree(src, dst) {
 
 // Freebuff 无 skill 机制：生成 TS 薄封装模板（API 未公开文档化，标注为模板）
 const FREEBUFF_WRAPPER = `/**
- * session-sync 薄封装（Freebuff / Codebuff）
+ * ai-session-import 薄封装（Freebuff / Codebuff）
  *
  * ⚠️ 模板文件：Freebuff 的 agent 定义 API 未公开文档化，字段名请按你当前版本调整。
  * 实际逻辑全部在共享根 CLI 里，这里只负责把自然语言请求转成一次 CLI 调用。
@@ -61,14 +63,14 @@ const FREEBUFF_WRAPPER = `/**
  *     → node "{{CLI}}" import --from codex --since 7d --apply
  */
 export const sessionSync = {
-  id: 'session-sync',
-  displayName: 'Session Sync（跨 agent 会话同步）',
+  id: 'ai-session-import',
+  displayName: 'AI Session Import（跨 agent 会话导入）',
   description:
-    '在任意 coding agent 之间同步会话历史。幂等、跨链路去重、round-trip 收敛。' +
-    '支持按时间范围/项目/多来源多目的地批量同步。',
+    '在任意 coding agent 之间导入会话历史。幂等、跨链路去重、round-trip 收敛。' +
+    '支持按时间范围/项目/多来源多目的地批量导入。',
   // 交给模型自行决定调用哪个子命令（detect / list / status / import / verify）
   instructions: [
-    '你是会话同步助手。执行前先运行 detect 看清环境，再用 status 预览，最后 import --apply 落盘。',
+    '你是会话导入助手。执行前先运行 detect 看清环境，再用 status 预览，最后 import --apply 落盘。',
     'CLI 绝对路径：{{CLI}}',
     '默认目标 = 当前 agent；用户说"导到 X"时才加 --into X。',
     '宿主装在自定义目录时，先看 detect 的逐家证据行；写侧要用 --data-root <变体>=<目录> 点名。',
@@ -80,7 +82,7 @@ export const sessionSync = {
 
 function freebuffWrapper(cwd, cliPath) {
   const dir = path.join(cwd, '.agents');
-  const file = path.join(dir, 'session-sync.ts');
+  const file = path.join(dir, 'ai-session-import.ts');
   ensureDir(dir);
   fs.writeFileSync(file, FREEBUFF_WRAPPER.split(CLI_PLACEHOLDER).join(cliPath), 'utf8');
   return file;
@@ -146,7 +148,7 @@ export function installSkill(ctx, opts = {}) {
       if (v === 'freebuff') {
         const cwd = opts.cwd || process.cwd();
         if (opts.dryRun) {
-          actions.push({ kind: 'bridge', variant: v, path: path.join(cwd, '.agents', 'session-sync.ts'), status: 'would-write', note: 'TS 薄封装模板' });
+          actions.push({ kind: 'bridge', variant: v, path: path.join(cwd, '.agents', 'ai-session-import.ts'), status: 'would-write', note: 'TS 薄封装模板' });
         } else {
           const file = freebuffWrapper(cwd, cli);
           actions.push({ kind: 'bridge', variant: v, path: file, status: 'written', note: 'TS 薄封装模板（字段名可能需按版本调整）' });
@@ -187,10 +189,10 @@ export function installSkill(ctx, opts = {}) {
 function writeLaunchers(sharedDir) {
   const bin = path.join(sharedDir, 'bin');
   ensureDir(bin);
-  const sh = path.join(bin, 'session-sync');
-  fs.writeFileSync(sh, '#!/usr/bin/env node\nimport("./session-sync.mjs");\n', 'utf8');
-  const cmd = path.join(bin, 'session-sync.cmd');
-  fs.writeFileSync(cmd, '@echo off\r\nnode "%~dp0session-sync.mjs" %*\r\n', 'utf8');
+  const sh = path.join(bin, 'ai-session-import');
+  fs.writeFileSync(sh, '#!/usr/bin/env node\nimport("./ai-session-import.mjs");\n', 'utf8');
+  const cmd = path.join(bin, 'ai-session-import.cmd');
+  fs.writeFileSync(cmd, '@echo off\r\nnode "%~dp0ai-session-import.mjs" %*\r\n', 'utf8');
 }
 
 export function uninstallSkill(ctx, opts = {}) {
@@ -202,10 +204,10 @@ export function uninstallSkill(ctx, opts = {}) {
     if (!VARIANTS[v]) continue;
     const skillsDir = resolveRoot(v, ctx).skillsDir;
     if (!skillsDir) {
-      // Freebuff 没有 skill 目录，装的时候写的是 <cwd>/.agents/session-sync.ts。
+      // Freebuff 没有 skill 目录，装的时候写的是 <cwd>/.agents/ai-session-import.ts。
       // 不删它，卸载就永远留一个指向已删除 CLI 的封装 —— 而且用户以为已经卸干净了。
       if (v === 'freebuff') {
-        const file = path.join(opts.cwd || process.cwd(), '.agents', 'session-sync.ts');
+        const file = path.join(opts.cwd || process.cwd(), '.agents', 'ai-session-import.ts');
         if (fs.existsSync(file)) {
           if (!opts.dryRun) fs.rmSync(file, { force: true });
           actions.push({ kind: 'bridge', variant: v, path: file, status: opts.dryRun ? 'would-remove' : 'removed', note: 'TS 薄封装' });
@@ -228,7 +230,7 @@ export function uninstallSkill(ctx, opts = {}) {
     actions.push({ kind: 'shared', path: sharedDir, status: 'kept', note: '加 --purge 一并删除' });
   }
 
-  // --purge 时顺手清空父目录：安装会 ensureDir(~/.agents/skills/session-sync)，
+  // --purge 时顺手清空父目录：安装会 ensureDir(~/.agents/skills/ai-session-import)，
   // 只删最内层就留下一串空壳，「卸载干净」变成一句空话
   if (opts.purge && !opts.dryRun) {
     for (const dir of [path.dirname(sharedDir), path.dirname(path.dirname(sharedDir))]) {

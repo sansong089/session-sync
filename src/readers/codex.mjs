@@ -16,6 +16,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { candidateRoots } from '../roots.mjs';
+import { cmpPath } from '../util.mjs';
 import {
   makeSession,
   messageItem,
@@ -80,29 +81,106 @@ function threadTitles(ctx) {
 }
 
 /**
- * 侧栏的项目名在 `.codex-global-state.json`：`thread-project-assignments[线程]` → 项目，
- * 项目显示名 = `local-projects[projectId].name`（宿主侧栏用的就是它）。
+ * 归属（挂在哪个账号下）以**线程库 threads 行**为准。
  *
- * 只取「有 assignment」这一正信号。`projectless-thread-ids` **不能**用来判 scope：
+ * 为什么不是 rollout 头行：切账号只改挂载登记（threads 两列），绝不改会话历史正文；
+ * 头行里的 creator_* 是「这条会话当初由谁创建」的历史事实，读侧若仍以它为准，
+ * 切完账号读回来还是旧账号 —— 挂载变更就白做了。库里没有这一行时才退回头行（老代际/未登记）。
+ * @returns {Map<string, {id:string, accountId:string|null}>}
+ */
+function threadAccounts(ctx) {
+  const file = threadsDbFile(ctx);
+  const map = new Map();
+  if (!file) return map;
+  try {
+    const db = new DatabaseSync(file);
+    try {
+      const cols = tableColumns(db, 'threads');
+      if (!cols.includes('id') || !cols.includes('creator_user_id')) return map;
+      const sel = ['id', 'creator_user_id', cols.includes('creator_account_id') ? 'creator_account_id' : null].filter(Boolean).join(',');
+      for (const r of db.prepare(`SELECT ${sel} FROM threads`).all()) {
+        const uid = String(r.creator_user_id ?? '').trim();
+        if (!uid) continue;
+        map.set(String(r.id), { id: uid, accountId: r.creator_account_id ? String(r.creator_account_id) : null });
+      }
+    } finally { db.close(); }
+  } catch { /* 库读不出来 → 退回头行 */ }
+  return map;
+}
+
+/** 库行优先、头行兜底：两者都没有就是「无归属」，绝不猜 */
+function accountFor(threadAccounts, id, fromMeta) {
+  const row = threadAccounts.get(String(id));
+  if (row) return { variant: 'codex', id: row.id, accountId: row.accountId };
+  return fromMeta ?? null;
+}
+
+function stripWinPrefix(p) {
+  return String(p ?? '').replace(/^\\\\\?\\/, '').replace(/[\\/]+$/, '');
+}
+
+/**
+ * 侧栏的项目名：`thread-project-assignments` + `local-projects`（旧版）与
+ * `state_<N>.sqlite` `projects` / `project_roots` / `threads.project_id`（新版）双读合并。
+ *
+ * 只取「有 assignment / projects 行」这一正信号。`projectless-thread-ids` **不能**用来判 scope：
  * 本机实测有 112 条带 git 的项目会话也挂在这个名单里（宿主自己的历史脏数据），
  * 拿它改判会把项目会话错标成非项目 —— 分类仍以 cwd 是否落在宿主自管根为准。
  */
 function projectRegistry(ctx) {
+  const byId = new Map();
+  const byRoot = new Map();
   const file = path.join(path.dirname(sessionsRootOf(ctx) ?? ''), '.codex-global-state.json');
-  let st;
   try {
-    st = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return new Map();
+    const st = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const projects = st?.['local-projects'] && typeof st['local-projects'] === 'object' ? st['local-projects'] : {};
+    for (const p of Object.values(projects)) {
+      const name = String(p?.name ?? '').trim();
+      if (!name) continue;
+      for (const r of p?.rootPaths ?? []) {
+        const key = cmpPath(stripWinPrefix(r));
+        if (key && !byRoot.has(key)) byRoot.set(key, name);
+      }
+    }
+    const assignments = st?.['thread-project-assignments'] && typeof st['thread-project-assignments'] === 'object' ? st['thread-project-assignments'] : {};
+    for (const [threadId, a] of Object.entries(assignments)) {
+      const name = String(projects?.[a?.projectId]?.name ?? '').trim();
+      if (name) byId.set(String(threadId), name);
+    }
+  } catch { /* ignore */ }
+
+  const dbFile = threadsDbFile(ctx);
+  if (dbFile) {
+    try {
+      const db = new DatabaseSync(dbFile);
+      try {
+        const hasProjects = db.prepare("SELECT count(*) c FROM sqlite_master WHERE type='table' AND name='projects'").get()?.c > 0;
+        const hasRoots = db.prepare("SELECT count(*) c FROM sqlite_master WHERE type='table' AND name='project_roots'").get()?.c > 0;
+        if (hasProjects) {
+          const projNames = new Map();
+          for (const r of db.prepare('SELECT id, name FROM projects').all()) {
+            const n = String(r.name ?? '').trim();
+            if (n) projNames.set(String(r.id), n);
+          }
+          if (hasRoots) {
+            for (const r of db.prepare('SELECT project_id, path FROM project_roots ORDER BY position ASC').all()) {
+              const n = projNames.get(String(r.project_id));
+              const key = cmpPath(stripWinPrefix(r.path));
+              if (n && key && !byRoot.has(key)) byRoot.set(key, n);
+            }
+          }
+          const tcols = tableColumns(db, 'threads');
+          if (tcols.includes('id') && tcols.includes('project_id')) {
+            for (const r of db.prepare("SELECT id, project_id FROM threads WHERE project_id IS NOT NULL AND project_id <> ''").all()) {
+              const n = projNames.get(String(r.project_id));
+              if (n && !byId.has(String(r.id))) byId.set(String(r.id), n);
+            }
+          }
+        }
+      } finally { db.close(); }
+    } catch { /* ignore */ }
   }
-  const projects = st?.['local-projects'] && typeof st['local-projects'] === 'object' ? st['local-projects'] : {};
-  const assignments = st?.['thread-project-assignments'] && typeof st['thread-project-assignments'] === 'object' ? st['thread-project-assignments'] : {};
-  const names = new Map();
-  for (const [threadId, a] of Object.entries(assignments)) {
-    const name = String(projects?.[a?.projectId]?.name ?? '').trim();
-    if (name) names.set(String(threadId), name);
-  }
-  return names;
+  return { byId, byRoot };
 }
 
 function sessionDirs(ctx) {
@@ -382,6 +460,7 @@ export const codexReader = {
   list(ctx, opts = {}) {
     const out = [];
     const hostTitles = threadTitles(ctx);
+    const hostAccounts = threadAccounts(ctx);
     const projectNames = projectRegistry(ctx);
     for (const g of groupThreads(ctx).values()) {
       const acc = { createdAt: 0, updatedAt: 0, cwd: '', model: null, provenance: null, sessionId: g.id, hasGit: false, git: null, account: null };
@@ -408,13 +487,13 @@ export const codexReader = {
         title: hostTitles.get(tid) || previewTitle(preview) || 'untitled',
         preview: preview.replace(/\s+/g, ' ').slice(0, 120),
         cwd: acc.cwd,
-        projectName: projectNames.get(tid) ?? '',
+        projectName: projectNames.byId.get(tid) ?? projectNames.byRoot.get(cmpPath(stripWinPrefix(acc.cwd))) ?? '',
         createdAt: acc.createdAt,
         updatedAt: acc.updatedAt || fileMtime(first.file),
         turns: userMsgs,
         turnsApprox: false,
         model: acc.model,
-        account: acc.account,
+        account: accountFor(hostAccounts, tid, acc.account),
         hasGit: !!acc.hasGit,
         provenance: acc.provenance,
         sourcePath: first.file,
@@ -427,6 +506,7 @@ export const codexReader = {
 
   read(ctx, id) {
     const hostTitles = threadTitles(ctx);
+    const hostAccounts = threadAccounts(ctx);
     const g = groupThreads(ctx).get(String(id));
     if (!g) return null;
     const lines = g.segments.flatMap((seg) => parseJsonl(readText(seg.file)));
@@ -447,7 +527,7 @@ export const codexReader = {
       createdAt: acc.createdAt,
       updatedAt: acc.updatedAt,
       model: acc.model,
-      account: acc.account,
+      account: accountFor(hostAccounts, String(id), acc.account),
       turns,
       meta: {
         sourcePath: g.segments[0].file,

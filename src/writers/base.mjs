@@ -117,8 +117,9 @@ function whereSqlOf(pairs) {
  */
 export function resolveKeyWhere(idCols, idVals) {
   const cols = Array.isArray(idCols) ? idCols : [idCols];
-  const vals = (idVals ?? []).map((v) => String(v ?? ''));
-  if (vals.length !== cols.length || vals.some((v) => !v)) return { ok: false, reason: 'key-unresolved' };
+  const raw = Array.isArray(idVals) ? idVals : [];
+  const vals = raw.map((v) => (typeof v === 'number' && Number.isFinite(v) ? v : String(v ?? '')));
+  if (vals.length !== cols.length || vals.some((v) => v === '' || v == null)) return { ok: false, reason: 'key-unresolved' };
   const pairs = cols.map((c, i) => [c, vals[i]]);
   return { ok: true, cols, vals, pairs, sql: condOf(pairs) };
 }

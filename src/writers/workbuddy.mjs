@@ -33,11 +33,12 @@ import {
 } from './base.mjs';
 import { makeTitleSyncer } from './title-slots.mjs';
 import { fitTitleFor, TITLE_MAX } from '../titles.mjs';
-import { accountIdOf } from '../placement.mjs';
+import { accountIdOf, matchInternalRoot } from '../placement.mjs';
 import { currentAccount } from '../accounts.mjs';
-import { cmpPath, isDir } from '../util.mjs';
+import { baseNameOf, cmpPath, isDir, uuidv7 } from '../util.mjs';
 import { roleRoots, writeRootOf } from '../roots.mjs';
 import { tableColumns, tableExists } from '../readers/base.mjs';
+import { workspaceDisplayNames } from '../readers/workbuddy.mjs';
 
 function projectsRoot(ctx, variant) {
   return writeRootOf(variant, ctx, 'projects')?.path ?? null;
@@ -225,39 +226,318 @@ function isPlaygroundCwd(cwd) {
   return /WorkBuddy/i.test(String(cwd ?? '')) ? 1 : 0;
 }
 
-/**
- * WorkBuddy 新版用 spaces 表做「项目 = 空间」归属：侧栏项目页按会话行的 space_id
- * 过滤（宿主 matchesConversationFilter 的 spaceId 判据），我们导入的项目会话若把
- * space_id 留成 NULL，正文和 sessions 行都写对了却不在任何项目下显示。
- * 只认宿主自己登记、仍然 active 的空间；路径按 cmpPath 比（宿主 cwd 正反斜杠混用）。
- * 认不到就留 NULL（宿主按 legacy 处理），绝不凭空造 space id —— 那是宿主自管实体。
- */
-function matchSpaceId(db, cwd, scope) {
-  if (!cwd || scope === 'none' || !tableExists(db, 'spaces')) return null;
-  const cols = tableColumns(db, 'spaces');
-  if (!cols.includes('id')) return null;
-  const paths = ['primary_folder_path', 'create_folder_path'].filter((c) => cols.includes(c));
-  if (!paths.length) return null;
-  const where = [];
-  if (cols.includes('deleted_at')) where.push('(deleted_at IS NULL OR deleted_at < 0)');
-  if (cols.includes('status')) where.push("status = 'active'");
-  let rows;
+function readHostDeviceId(ctx, variant) {
+  const root = workbuddyRoot(ctx, variant)?.path;
+  if (!root) return null;
   try {
-    rows = db.prepare(`SELECT id, ${paths.join(', ')} FROM spaces${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`).all();
+    const raw = fs.readFileSync(path.join(root, 'device-id'), 'utf8').trim().toLowerCase();
+    return raw || null;
   } catch {
     return null;
   }
-  const key = cmpPath(cwd);
-  let fallback = null;
-  for (const r of rows) {
-    for (const p of paths) {
-      if (!r[p] || cmpPath(r[p]) !== key) continue;
-      // primary_folder_path 是空间的主目录，优先于历史 create_folder_path
-      if (p === 'primary_folder_path') return String(r.id);
-      fallback ??= String(r.id);
+}
+
+function resolveDeviceIdForInsert(ctx, variant, db) {
+  const fromFile = readHostDeviceId(ctx, variant);
+  if (fromFile) return fromFile;
+  const cols = tableColumns(db, 'spaces');
+  if (!cols.includes('device_id')) return '';
+  const where = ['device_id IS NOT NULL', "device_id <> ''"];
+  if (cols.includes('transport')) where.push("transport = 'local'");
+  const row = db.prepare(`SELECT device_id FROM spaces WHERE ${where.join(' AND ')} LIMIT 1`).get();
+  return row?.device_id ? String(row.device_id) : '';
+}
+
+function normalizeStoredSpacePath(cwd, ctx) {
+  const raw = String(cwd ?? '').trim();
+  if (!raw) return '';
+  const isWin = ctx?.platform === 'win32' || /^[A-Za-z]:[\\/]/.test(raw);
+  if (isWin) {
+    const n = path.win32.normalize(raw);
+    return /^[A-Za-z]:\\$/.test(n) ? n : n.replace(/\\+$/, '');
+  }
+  const n = path.posix.normalize(raw);
+  return n === '/' ? n : n.replace(/\/+$/, '');
+}
+
+function loadActiveSpaces(db, { userId = null, hostDeviceId = null } = {}) {
+  if (!tableExists(db, 'spaces')) return [];
+  const cols = tableColumns(db, 'spaces');
+  if (!cols.includes('id')) return [];
+  const sel = ['id', 'name', 'primary_folder_path', 'create_folder_path', 'last_activity_at'].filter((c) => cols.includes(c));
+  const where = [];
+  const params = [];
+  if (cols.includes('deleted_at')) where.push('(deleted_at IS NULL OR deleted_at < 0)');
+  if (cols.includes('status')) where.push("status = 'active'");
+  if (cols.includes('transport')) where.push("transport = 'local'");
+  if (userId && cols.includes('user_id')) {
+    where.push('user_id = ?');
+    params.push(String(userId));
+  }
+  if (hostDeviceId && cols.includes('device_id')) {
+    where.push('device_id = ?');
+    params.push(String(hostDeviceId));
+  }
+  const rows = db.prepare(`SELECT ${sel.join(', ')} FROM spaces${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`).all(...params);
+  const hasFoldersTable = tableExists(db, 'space_folders');
+  const spaces = rows.map((r) => ({ ...r, id: String(r.id), folders: [], hasFoldersTable }));
+  if (spaces.length && hasFoldersTable) {
+    const sfCols = tableColumns(db, 'space_folders');
+    if (sfCols.includes('space_id') && sfCols.includes('path')) {
+      const byId = new Map(spaces.map((s) => [s.id, s]));
+      const order = sfCols.includes('sort_order') ? ' ORDER BY sort_order ASC' : '';
+      for (const f of db.prepare(`SELECT space_id, path FROM space_folders${order}`).all()) {
+        const sp = byId.get(String(f.space_id));
+        if (sp && f.path) sp.folders.push(String(f.path));
+      }
     }
   }
-  return fallback;
+  return spaces;
+}
+
+function spaceCanMatchCreatePath(space) {
+  return !space.hasFoldersTable || (!space.primary_folder_path && !space.folders?.length);
+}
+
+function spaceMatchesCwd(space, cwd) {
+  const key = cmpPath(cwd);
+  if (!key || !space) return false;
+  if (space.primary_folder_path && cmpPath(space.primary_folder_path) === key) return true;
+  if (space.folders?.some((p) => cmpPath(p) === key)) return true;
+  if (spaceCanMatchCreatePath(space) && space.create_folder_path && cmpPath(space.create_folder_path) === key) return true;
+  return false;
+}
+
+function matchSpaceFromList(spaces, cwd) {
+  const key = cmpPath(cwd);
+  if (!key || !spaces.length) return null;
+  // primary_folder_path 是空间的主目录，优先于 space_folders 与历史 create_folder_path
+  for (const s of spaces) {
+    if (s.primary_folder_path && cmpPath(s.primary_folder_path) === key) return s;
+  }
+  for (const s of spaces) {
+    if (s.folders?.some((p) => cmpPath(p) === key)) return s;
+  }
+  for (const s of spaces) {
+    if (spaceCanMatchCreatePath(s) && s.create_folder_path && cmpPath(s.create_folder_path) === key) return s;
+  }
+  return null;
+}
+
+/**
+ * WorkBuddy 新版用 spaces 表做「项目 = 空间」归属：侧栏项目页按会话行的 space_id
+ * 过滤（且 spaces 本身按 user_id / transport / device_id 分区）。
+ * 导入场景只认目标账号已有且仍然 active 的本地空间，认不到留 NULL；
+ * switchAccount 场景再按宿主建空间契约补建目标账号缺失的空间。
+ */
+function matchSpaceId(db, cwd, scope, userId = null, { hostDeviceId = null } = {}) {
+  if (!cwd || scope === 'none' || !tableExists(db, 'spaces')) return null;
+  const spaces = loadActiveSpaces(db, { userId, hostDeviceId });
+  return matchSpaceFromList(spaces, cwd)?.id ?? null;
+}
+
+function deriveSpaceName(ctx, variant, normalizedPath, activeSpaces) {
+  const displayNames = workspaceDisplayNames(ctx, variant);
+  const renamed = displayNames.get(cmpPath(normalizedPath));
+  const base = (renamed || baseNameOf(normalizedPath) || 'workspace').trim() || 'workspace';
+  const used = new Set(activeSpaces.map((s) => String(s.name ?? '').trim()).filter(Boolean));
+  if (!used.has(base)) return base;
+  let idx = 2;
+  while (used.has(`${base} (${idx})`)) idx++;
+  return `${base} (${idx})`;
+}
+
+function nextSpaceSortOrder(db, uid, hostDeviceId) {
+  const cols = tableColumns(db, 'spaces');
+  if (!cols.includes('sort_order')) return 0;
+  const where = [];
+  const params = [];
+  if (cols.includes('deleted_at')) where.push('(deleted_at IS NULL OR deleted_at < 0)');
+  if (cols.includes('status')) where.push("status = 'active'");
+  if (cols.includes('transport')) where.push("transport = 'local'");
+  if (uid && cols.includes('user_id')) {
+    where.push('user_id = ?');
+    params.push(String(uid));
+  }
+  if (hostDeviceId && cols.includes('device_id')) {
+    where.push('device_id = ?');
+    params.push(String(hostDeviceId));
+  }
+  const row = db.prepare(`SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order FROM spaces${where.length ? ` WHERE ${where.join(' AND ')}` : ''}`).get(...params);
+  return Number(row?.next_order ?? 0);
+}
+
+function ensureSpaceForCwd(ctx, variant, db, { cwd, uid, sessionActivityAt }) {
+  const hostDeviceId = readHostDeviceId(ctx, variant);
+  const activeSpaces = loadActiveSpaces(db, { userId: uid, hostDeviceId });
+  const existing = matchSpaceFromList(activeSpaces, cwd);
+  if (existing) return { spaceId: existing.id, spaceName: existing.name ?? baseNameOf(cwd), created: false };
+
+  const now = Date.now();
+  const normalizedPath = normalizeStoredSpacePath(cwd, ctx);
+  const name = deriveSpaceName(ctx, variant, normalizedPath, activeSpaces);
+  const spaceId = uuidv7(now);
+  const deviceId = hostDeviceId || resolveDeviceIdForInsert(ctx, variant, db);
+  const activity = Number(sessionActivityAt) > 0 ? Number(sessionActivityAt) : now;
+  const sortOrder = nextSpaceSortOrder(db, uid, hostDeviceId);
+
+  const ins = insertRowFiltered(db, 'spaces', [
+    ['id', spaceId],
+    ['user_id', String(uid)],
+    ['device_id', deviceId],
+    ['name', name],
+    ['primary_folder_path', normalizedPath],
+    ['create_folder_path', normalizedPath],
+    ['pinned', 0],
+    ['sort_order', sortOrder],
+    ['status', 'active'],
+    ['transport', 'local'],
+    ['conversation_origin', null],
+    ['deleted_at', -1],
+    ['created_at', now],
+    ['updated_at', now],
+    ['source_kind', 'seed'],
+    ['last_activity_at', activity],
+  ]);
+  if (!ins.ok) throw new Error(ins.error || 'space-insert-failed');
+
+  if (tableExists(db, 'space_folders')) {
+    const sf = insertRowFiltered(db, 'space_folders', [
+      ['space_id', spaceId],
+      ['path', normalizedPath],
+      ['sort_order', 0],
+    ]);
+    if (!sf.ok) throw new Error(sf.error || 'space-folder-insert-failed');
+  }
+  return { spaceId, spaceName: name, created: true };
+}
+
+function isWorkbuddyProjectSession(row, ctx) {
+  if (!row) return false;
+  if (row.project_id != null && String(row.project_id).trim() !== '') return false;
+  if (row.transport != null && String(row.transport).trim() !== '' && String(row.transport) !== 'local') return false;
+  if (Number(row.is_playground ?? 0) === 1) return false;
+  const cwd = String(row.cwd ?? '').trim();
+  if (!cwd) return false;
+  if (matchInternalRoot(cwd, ctx)) return false;
+  return true;
+}
+
+function isForeignSpaceId(db, spaceId, uid) {
+  if (spaceId == null || String(spaceId) === '') return false;
+  const cols = tableColumns(db, 'spaces');
+  if (!cols.includes('id') || !cols.includes('user_id')) return false;
+  const row = db.prepare('SELECT user_id FROM spaces WHERE id = ?').get(String(spaceId));
+  return Boolean(row?.user_id && String(row.user_id) !== String(uid));
+}
+
+function inspectWorkbuddySwitch(ctx, variant, db, { targetId, account, onlyImported = false } = {}) {
+  const warnings = [];
+  const uid = accountIdOf(account);
+  if (!uid) {
+    return { ok: false, action: 'refused', error: `account-unusable: 目标账户里没有可用的 id（${JSON.stringify(account ?? null).slice(0, 80)}）`, warnings };
+  }
+  const cols = tableColumns(db, 'sessions');
+  if (!cols.includes('user_id')) {
+    return { ok: false, action: 'refused', error: 'sessions-user-id-column-absent', warnings };
+  }
+  const id = String(targetId);
+  const wanted = ['id', 'user_id', 'space_id', 'cwd', 'title', 'deleted_at', 'updated_at', 'created_at', 'last_activity_at', 'is_playground', 'transport', 'project_id'].filter((c) => cols.includes(c));
+  const row = db.prepare(`SELECT ${wanted.join(',')} FROM sessions WHERE id = ?`).get(id);
+  if (!row) {
+    return { ok: false, action: 'not-found', error: `row-not-found: sessions 表里没有 ${id}`, sourceAccount: null, targetAccount: uid, warnings };
+  }
+  const sourceAccount = row.user_id != null && String(row.user_id) !== '' ? String(row.user_id) : null;
+  if (cols.includes('deleted_at') && row.deleted_at != null) {
+    return { ok: false, action: 'refused', error: 'row-deleted: 宿主已删除该行（列表谓词含 deleted_at IS NULL），改标也不会可见', sourceAccount, targetAccount: uid, warnings };
+  }
+
+  const hasSpace = cols.includes('space_id') && tableExists(db, 'spaces');
+  const isImported = isImportedBody(ctx, variant, id);
+  const projectSession = hasSpace && isWorkbuddyProjectSession(row, ctx);
+  const sessionActivityAt = Number(row.last_activity_at ?? row.updated_at ?? row.created_at ?? 0) || Date.now();
+
+  if (!hasSpace) {
+    if (sourceAccount === uid) {
+      return { ok: true, action: 'already', sourceAccount, targetAccount: uid, projectCreated: false, spaceVerified: true, warnings: ['already-target-account: 现归属就是目标账号，未做任何改动'] };
+    }
+    if (onlyImported && !isImported) {
+      return { ok: false, action: 'refused', error: 'not-imported-row: 该条正文没有 session-sync 标记，--only-imported 下不改宿主原生行', sourceAccount, targetAccount: uid, warnings };
+    }
+    if (!isImported) warnings.push(`foreign-switch-authorized: 这条是宿主原生行（无 session-sync 标记），按点名授权改标 ${sourceAccount ?? '(无归属)'} → ${uid}`);
+    return { ok: true, action: 'retagged', row, wanted, hasSpace: false, spaceAction: 'none', nextSpaceId: null, projectCreated: false, sessionActivityAt, sourceAccount, targetAccount: uid, warnings };
+  }
+
+  if (!projectSession) {
+    const clearForeignSpace = isForeignSpaceId(db, row.space_id, uid);
+    if (sourceAccount === uid && !clearForeignSpace) {
+      return { ok: true, action: 'already', sourceAccount, targetAccount: uid, spaceId: row.space_id ?? null, spaceVerified: true, projectCreated: false, warnings: ['already-target-account: 现归属就是目标账号，未做任何改动'] };
+    }
+    if (onlyImported && !isImported) {
+      return { ok: false, action: 'refused', error: 'not-imported-row: 该条正文没有 session-sync 标记，--only-imported 下不改宿主原生行', sourceAccount, targetAccount: uid, warnings };
+    }
+    if (!isImported && sourceAccount !== uid) warnings.push(`foreign-switch-authorized: 这条是宿主原生行（无 session-sync 标记），按点名授权改标 ${sourceAccount ?? '(无归属)'} → ${uid}`);
+    if (clearForeignSpace) warnings.push(`space-cleared: 非项目会话原 space_id (${row.space_id}) 属于其他账号，已置空`);
+    return {
+      ok: true,
+      action: 'retagged',
+      row,
+      wanted,
+      hasSpace: true,
+      spaceAction: clearForeignSpace ? 'clear' : 'none',
+      nextSpaceId: clearForeignSpace ? null : (row.space_id ?? null),
+      projectCreated: false,
+      sessionActivityAt,
+      sourceAccount,
+      targetAccount: uid,
+      warnings,
+    };
+  }
+
+  const hostDeviceId = readHostDeviceId(ctx, variant);
+  const activeSpaces = loadActiveSpaces(db, { userId: uid, hostDeviceId });
+  const currentSpace = row.space_id != null && String(row.space_id) !== '' ? activeSpaces.find((s) => s.id === String(row.space_id)) : null;
+  const matchedSpace = currentSpace && spaceMatchesCwd(currentSpace, row.cwd)
+    ? currentSpace
+    : matchSpaceFromList(activeSpaces, row.cwd);
+
+  if (sourceAccount === uid && matchedSpace && String(row.space_id ?? '') === matchedSpace.id) {
+    return {
+      ok: true,
+      action: 'already',
+      sourceAccount,
+      targetAccount: uid,
+      spaceId: matchedSpace.id,
+      spaceVerified: true,
+      projectCreated: false,
+      warnings: ['already-target-account: 现归属与项目空间均已是目标账号，未做任何改动'],
+    };
+  }
+  if (onlyImported && !isImported) {
+    return { ok: false, action: 'refused', error: 'not-imported-row: 该条正文没有 session-sync 标记，--only-imported 下不改宿主原生行', sourceAccount, targetAccount: uid, warnings };
+  }
+  if (!isImported && sourceAccount !== uid) {
+    warnings.push(`foreign-switch-authorized: 这条是宿主原生行（无 session-sync 标记），按点名授权改标 ${sourceAccount ?? '(无归属)'} → ${uid}`);
+  }
+  if (sourceAccount === uid) {
+    warnings.push(`space-repair: 账号已是目标 uid，但原 space_id（${row.space_id ?? 'NULL'}）未归属目标账号的该项目空间`);
+  }
+  const projectCreated = !matchedSpace;
+  return {
+    ok: true,
+    action: 'retagged',
+    row,
+    wanted,
+    hasSpace: true,
+    spaceAction: projectCreated ? 'create-and-bind' : 'bind-existing',
+    matchedSpace,
+    nextSpaceId: matchedSpace?.id ?? null,
+    projectCreated,
+    sessionActivityAt,
+    sourceAccount,
+    targetAccount: uid,
+    warnings,
+  };
 }
 
 /**
@@ -282,8 +562,9 @@ export function upsertSessionIndex(ctx, variant, info) {
 
     const id = String(info.targetId);
     const hasSpace = scols.includes('space_id');
-    const existing = db.prepare(`SELECT id${hasSpace ? ', space_id' : ''} FROM sessions WHERE id = ?`).get(id);
-    const spaceId = hasSpace ? matchSpaceId(db, info.cwd, info.scope ?? null) : null;
+    const existingCols = ['id', ...(scols.includes('user_id') ? ['user_id'] : []), ...(hasSpace ? ['space_id'] : [])];
+    const existing = db.prepare(`SELECT ${existingCols.join(', ')} FROM sessions WHERE id = ?`).get(id);
+    const hostDeviceId = readHostDeviceId(ctx, variant);
     const now = Date.now();
     const createdAt = info.createdAt || now;
     const updatedAt = info.updatedAt || now;
@@ -306,12 +587,17 @@ export function upsertSessionIndex(ctx, variant, info) {
       ];
       if (info.model) sets.push(['model', info.model]);
       // 存量导入行的索引自愈：只补我们自己写过的行里缺的 space_id，宿主原生行一律不动
-      if (hasSpace && spaceId && !existing.space_id && isImportedBody(ctx, variant, id)) sets.push(['space_id', spaceId]);
+      if (hasSpace && !existing.space_id && isImportedBody(ctx, variant, id)) {
+        const ownerUid = existing.user_id ? String(existing.user_id) : null;
+        const spaceId = matchSpaceId(db, info.cwd, info.scope ?? null, ownerUid, { hostDeviceId });
+        if (spaceId) sets.push(['space_id', spaceId]);
+      }
       updateRowFiltered(db, 'sessions', sets, { id });
       return { ok: true, created: false };
     }
 
     const picked = pickUserId(ctx, variant, { account: info.account });
+    const spaceId = hasSpace ? matchSpaceId(db, info.cwd, info.scope ?? null, picked.uid, { hostDeviceId }) : null;
     const playground = info.scope === 'none' ? 1 : info.scope === 'project' ? 0 : isPlaygroundCwd(info.cwd);
 
     // 按库里**实际存在**的列裁剪 INSERT —— 与 reader 侧裁剪 SELECT 同一口径。
@@ -471,51 +757,154 @@ export function createWorkbuddyWriter({ variant }) {
     },
 
     /**
-     * 把一条会话索引行改标到目标账号（归属列 = sessions.user_id）。
+     * 切账号 dry-run 预告：按目标库实际是否已有该项目 space 返回是否会补建。
+     * 新版 spaces 按 user_id 分区，所以哪怕 sessions.user_id 已被旧版本切过、
+     * 只要 space_id 仍空着或还指向别的账号，也会判为需要重绑/补建而非 already。
+     */
+    switchPreview(ctx, { targetId, account, onlyImported = false } = {}) {
+      const dbFile = indexDbFile(ctx, variant);
+      if (!dbFile || !fs.existsSync(dbFile)) return { ok: false, action: 'refused', error: 'index-db-absent', warnings: [] };
+      let db;
+      try {
+        db = openIndexDb(dbFile);
+      } catch (err) {
+        return { ok: false, action: 'refused', error: `index-db-open-failed: ${err?.message ?? err}`, warnings: [] };
+      }
+      try {
+        const plan = inspectWorkbuddySwitch(ctx, variant, db, { targetId, account, onlyImported });
+        if (!plan.ok) {
+          return {
+            ok: false,
+            action: plan.action,
+            error: plan.error,
+            sourceAccount: plan.sourceAccount ?? null,
+            targetAccount: plan.targetAccount ?? null,
+            warnings: plan.warnings ?? [],
+          };
+        }
+        return {
+          ok: true,
+          action: plan.action === 'already' ? 'already' : 'retagged',
+          sourceAccount: plan.sourceAccount,
+          targetAccount: plan.targetAccount,
+          projectCreated: Boolean(plan.projectCreated),
+          warnings: plan.warnings ?? [],
+        };
+      } catch (err) {
+        return { ok: false, action: 'refused', error: `switch-preview-failed: ${err?.message ?? err}`, warnings: [] };
+      } finally {
+        try {
+          db.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    },
+
+    /**
+     * 把一条会话索引行切到目标账号：改 sessions.user_id，并在库使用 spaces 表时
+     * 把项目会话的 sessions.space_id 重绑到目标账号对应 cwd 的 active 本地 space
+     * （目标账号没有这个项目时按宿主契约新建 spaces + space_folders 行）。
      * 与 repair() 的区别：repair 是「批量自愈我们自己写过的行」，这里是「按 id 点名、切一条」，
      * 所以宿主原生行也在可切范围内（调用方已要求 --id 并逐条审计）；deleted_at 行拒绝。
-     * 不动 title/cwd：那些归 import 的索引自愈管，这里只翻归属，减少连带影响。
      */
     switchAccount(ctx, { targetId, account, onlyImported = false } = {}) {
-      const warnings = [];
-      const uid = accountIdOf(account);
-      if (!uid) return { ok: false, action: 'refused', error: `account-unusable: 目标账户里没有可用的 id（${JSON.stringify(account ?? null).slice(0, 80)}）` };
       const dbFile = indexDbFile(ctx, variant);
-      if (!dbFile || !fs.existsSync(dbFile)) return { ok: false, action: 'refused', error: 'index-db-absent' };
+      if (!dbFile || !fs.existsSync(dbFile)) return { ok: false, action: 'refused', error: 'index-db-absent', warnings: [] };
       const id = String(targetId);
       let db;
       try {
         db = openIndexDb(dbFile);
       } catch (err) {
-        return { ok: false, action: 'refused', error: `index-db-open-failed: ${err?.message ?? err}` };
+        return { ok: false, action: 'refused', error: `index-db-open-failed: ${err?.message ?? err}`, warnings: [] };
       }
       try {
-        const cols = tableColumns(db, 'sessions');
-        if (!cols.includes('user_id')) return { ok: false, action: 'refused', error: 'sessions-user-id-column-absent' };
-        const wanted = ['id', 'user_id', 'cwd', 'title', 'deleted_at', 'updated_at'].filter((c) => cols.includes(c));
-        const row = db.prepare(`SELECT ${wanted.join(',')} FROM sessions WHERE id = ?`).get(id);
-        if (!row) return { ok: false, action: 'not-found', error: `row-not-found: sessions 表里没有 ${id}`, sourceAccount: null, targetAccount: uid };
-        if (cols.includes('deleted_at') && row.deleted_at != null) {
-          return { ok: false, action: 'refused', error: 'row-deleted: 宿主已删除该行（列表谓词含 deleted_at IS NULL），改标也不会可见', sourceAccount: row.user_id ?? null, targetAccount: uid };
-        }
-        const sourceAccount = row.user_id ? String(row.user_id) : null;
-        if (sourceAccount === uid) return { ok: true, action: 'already', sourceAccount, targetAccount: uid, warnings };
-        if (onlyImported && !isImportedBody(ctx, variant, id)) {
-          return { ok: false, action: 'refused', error: 'not-imported-row: 该条正文没有 session-sync 标记，--only-imported 下不改宿主原生行', sourceAccount, targetAccount: uid };
-        }
-        if (!isImportedBody(ctx, variant, id)) warnings.push(`foreign-switch-authorized: 这条是宿主原生行（无 session-sync 标记），按点名授权改标 ${sourceAccount ?? '(无归属)'} → ${uid}`);
+        const plan = inspectWorkbuddySwitch(ctx, variant, db, { targetId: id, account, onlyImported });
+        if (!plan.ok) return plan;
+        if (plan.action === 'already') return plan;
 
-        const backup = writePreImage(ctx, variant, { targetId: id, before: Object.fromEntries(wanted.map((c) => [c, row[c] ?? null])) });
-        db.prepare('UPDATE sessions SET user_id = ? WHERE id = ?').run(uid, id);
-        const after = db.prepare('SELECT user_id FROM sessions WHERE id = ?').get(id);
-        if (String(after?.user_id ?? '') !== uid) return { ok: false, action: 'refused', error: 'retag-verify-failed: 改标后读回的不是目标 uid', backup, sourceAccount, targetAccount: uid };
+        const warnings = [...plan.warnings];
+        const uid = plan.targetAccount;
+        const backup = writePreImage(ctx, variant, { targetId: id, before: Object.fromEntries(plan.wanted.map((c) => [c, plan.row[c] ?? null])) });
+
+        let finalSpaceId = plan.nextSpaceId;
+        let projectCreated = false;
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          if (plan.spaceAction === 'create-and-bind') {
+            const ensured = ensureSpaceForCwd(ctx, variant, db, {
+              cwd: plan.row.cwd,
+              uid,
+              sessionActivityAt: plan.sessionActivityAt,
+            });
+            finalSpaceId = ensured.spaceId;
+            projectCreated = ensured.created;
+            if (ensured.created) warnings.push(`project-created: 目标账号没有这个项目，已在 spaces 表新建 ${ensured.spaceName} (${ensured.spaceId})`);
+          } else if (plan.spaceAction === 'bind-existing' && plan.matchedSpace) {
+            finalSpaceId = plan.matchedSpace.id;
+            const prevActivity = Number(plan.matchedSpace.last_activity_at ?? 0);
+            if (plan.sessionActivityAt > prevActivity) {
+              updateRowFiltered(db, 'spaces', [
+                ['last_activity_at', plan.sessionActivityAt],
+                ['updated_at', Date.now()],
+              ], { id: finalSpaceId }, { ifEmpty: 'skip' });
+            }
+          }
+          const sets = [['user_id', uid]];
+          if (plan.spaceAction !== 'none') sets.push(['space_id', finalSpaceId]);
+          const upd = updateRowFiltered(db, 'sessions', sets, { id });
+          if (!upd.ok) throw new Error(upd.error || 'session-update-failed');
+          db.exec('COMMIT');
+        } catch (txErr) {
+          try {
+            db.exec('ROLLBACK');
+          } catch {
+            /* ignore */
+          }
+          throw txErr;
+        }
+
+        const checkSpace = plan.spaceAction !== 'none';
+        const afterCols = ['user_id', ...(checkSpace ? ['space_id'] : [])];
+        const after = db.prepare(`SELECT ${afterCols.join(', ')} FROM sessions WHERE id = ?`).get(id);
+        if (String(after?.user_id ?? '') !== uid) {
+          return { ok: false, action: 'refused', error: 'retag-verify-failed: 改标后读回的不是目标 uid', backup, sourceAccount: plan.sourceAccount, targetAccount: uid, warnings };
+        }
+        if (checkSpace && String(after?.space_id ?? '') !== String(finalSpaceId ?? '')) {
+          return {
+            ok: false,
+            action: 'refused',
+            error: `retag-verify-failed: 改标后读回的 space_id (${after?.space_id ?? 'NULL'}) 与目标空间 (${finalSpaceId ?? 'NULL'}) 不一致`,
+            backup,
+            sourceAccount: plan.sourceAccount,
+            targetAccount: uid,
+            warnings,
+          };
+        }
+        if (checkSpace && finalSpaceId != null) {
+          const spaceExists = db.prepare('SELECT id FROM spaces WHERE id = ?').get(String(finalSpaceId));
+          if (!spaceExists) {
+            return { ok: false, action: 'refused', error: `retag-verify-failed: spaces 表里找不到新建/目标空间 ${finalSpaceId}`, backup, sourceAccount: plan.sourceAccount, targetAccount: uid, warnings };
+          }
+        }
 
         const cur = currentAccount(variant, ctx);
         if (cur?.id && cur.id !== uid) warnings.push(`target-not-current-login: 目标 uid 不是当前登录账号（当前 ${cur.id}）；宿主列表按 user_id = 当前登录过滤，切过去后要在宿主里登进这个账号才看得见`);
         if (!isDir(path.join(workbuddyRoot(ctx, variant).path, uid))) warnings.push('sidebar-snapshot-absent: 目标账号在本机还没有目录（宿主自管的侧栏快照缓存），我们不会替它造');
-        return { ok: true, action: 'retagged', path: dbFile, backup, sourceAccount, targetAccount: uid, warnings };
+        return {
+          ok: true,
+          action: 'retagged',
+          path: dbFile,
+          backup,
+          sourceAccount: plan.sourceAccount,
+          targetAccount: uid,
+          spaceId: plan.hasSpace ? finalSpaceId : null,
+          spaceVerified: true,
+          projectCreated,
+          warnings,
+        };
       } catch (err) {
-        return { ok: false, action: 'refused', error: `switch-failed: ${err?.message ?? err}` };
+        return { ok: false, action: 'refused', error: `switch-failed: ${err?.message ?? err}`, warnings: [] };
       } finally {
         try {
           db.close();
@@ -540,45 +929,52 @@ export function createWorkbuddyWriter({ variant }) {
       } catch (err) {
         return { ok: false, error: `index-db-open-failed: ${err?.message ?? err}`, retagged: 0, nativeUntouched: 0, spaceFixed: 0, warnings };
       }
+      let spaceFixed = 0;
       try {
+        // 先定位目标账号并改标我们写过的行，再按每行最终 user_id 补齐缺失的 space_id ——
+        // 这样新表 spaces 按账号分区时，补出来的 space_id 不会指向旧账号的同名项目空间。
+        const picked = pickUserId(ctx, variant, { account });
+        const target = picked.source === 'target-default' ? null : picked.uid;
+        let ours = 0;
+        let native = 0;
+        let retagged = 0;
+        const scols = tableColumns(db, 'sessions');
+        if (target && scols.includes('user_id')) {
+          const rows = db.prepare('SELECT id, user_id FROM sessions WHERE user_id IS NOT NULL').all();
+          const upd = db.prepare('UPDATE sessions SET user_id = ? WHERE id = ?');
+          for (const r of rows) {
+            if (r.user_id === target) continue;
+            if (!isImportedBody(ctx, variant, r.id)) {
+              native++;
+              continue;
+            }
+            ours++;
+            upd.run(target, String(r.id));
+            retagged++;
+          }
+          if (ours + native > 0) {
+            warnings.push(`account-mismatch: 现库有 ${ours + native} 行属另一登录态，其中我们写的 ${ours} 行已改标，宿主原生 ${native} 行未动`);
+          }
+        }
         // 项目空间归属自愈：只补我们自己写过的行里空着的 space_id。
         // 宿主原生行的 NULL 是它自己的 legacy 状态，一律不动。
-        let spaceFixed = 0;
-        if (tableColumns(db, 'sessions').includes('space_id')) {
+        if (scols.includes('space_id')) {
+          const hostDeviceId = readHostDeviceId(ctx, variant);
+          const hasUser = scols.includes('user_id');
           const updSpace = db.prepare('UPDATE sessions SET space_id = ? WHERE id = ?');
-          for (const r of db.prepare('SELECT id, cwd, space_id FROM sessions').all()) {
+          for (const r of db.prepare(`SELECT id, cwd, space_id${hasUser ? ', user_id' : ''} FROM sessions`).all()) {
             if (r.space_id || !isImportedBody(ctx, variant, r.id)) continue;
-            const sid = matchSpaceId(db, r.cwd, null);
+            const ownerUid = hasUser && r.user_id ? String(r.user_id) : null;
+            const sid = matchSpaceId(db, r.cwd, null, ownerUid, { hostDeviceId });
             if (!sid) continue;
             updSpace.run(sid, String(r.id));
             spaceFixed++;
           }
         }
         if (spaceFixed) warnings.push(`space-missing: 已给 ${spaceFixed} 条导入会话补上项目空间归属`);
-        // --account 决定改标归属（与新建行同口径）；没有就取当前登录 uid
-        const picked = pickUserId(ctx, variant, { account });
-        const target = picked.source === 'target-default' ? null : picked.uid;
         if (!target) {
-          warnings.push('account-snapshot-missing: 读不到 primary.uid，未改标任何行');
+          warnings.unshift('account-snapshot-missing: 读不到 primary.uid，未改标任何行');
           return { ok: true, retagged: 0, nativeUntouched: 0, spaceFixed, warnings };
-        }
-        const rows = db.prepare('SELECT id, user_id FROM sessions WHERE user_id IS NOT NULL').all();
-        const upd = db.prepare('UPDATE sessions SET user_id = ? WHERE id = ?');
-        let ours = 0;
-        let native = 0;
-        let retagged = 0;
-        for (const r of rows) {
-          if (r.user_id === target) continue;
-          if (!isImportedBody(ctx, variant, r.id)) {
-            native++;
-            continue;
-          }
-          ours++;
-          upd.run(target, String(r.id));
-          retagged++;
-        }
-        if (ours + native > 0) {
-          warnings.push(`account-mismatch: 现库有 ${ours + native} 行属另一登录态，其中我们写的 ${ours} 行已改标，宿主原生 ${native} 行未动`);
         }
         return { ok: true, retagged, nativeUntouched: native, spaceFixed, warnings };
       } catch (err) {

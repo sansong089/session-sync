@@ -2,7 +2,7 @@
 
 本文件只登记**各家宿主自身**的数据组织规格：数据落在哪、目录怎么分层、一会话由什么构成、
 库里有哪些表、每张表的列与约束是什么、宿主靠什么把会话列出来。
-本程序（session-sync）自身的实现规格见 [`program-spec.md`](program-spec.md)，两边不重复登记。
+本程序（ai-session-import）自身的实现规格见 [`program-spec.md`](program-spec.md)，两边不重复登记。
 
 `<home>` = 用户主目录；`%APPDATA%` / `%LOCALAPPDATA%` 仅 Windows；`<slug>` / `<id>` 等为占位符。
 **本文件是规格文档，不记录取证环境、版本快照与实例数据**；证据登记与待证 backlog 见文末。
@@ -769,9 +769,9 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 ├── brain/<uuid>/                        # 会话关联的脑图 / 记忆目录
 ├── cache/                               # last_conversations.json / projects.json / onboarding.json
 ├── implicit/                            # *.pb 二进制隐式状态
-├── knowledge/ log/ updater/ bin/ builtin/ skills/  # 知识库、日志、升级器与技能
+├── knowledge/ log/ updater/ bin/ builtin/ skills/  # 知识库、日志、升级器与旧 CLI 技能目录
 ├── cli.log / history.jsonl / installation_id / last_check.timestamp / settings.json
-└── （无项目表、无账号分区目录）
+└── （无项目表、无账号分区目录；全局自定义配置与技能在 <home>/.gemini/config/skills/）
 ```
 
 **【真机】 库全貌与用途分组**：
@@ -796,7 +796,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
 | 会话边界 | 一会话 = 一个 `<uuid>.db` 文件 | 【真机】 |
-| 会话 ID 形态 | db 文件名（uuid） | 【真机】 |
+| 会话 ID 形态 | 36 位标准带连字符 UUID（db 文件名与摘要库 `conversation_id` 均为带连字符 UUID，不可裸用 32 位 hex） | 【真机】 |
 | 命名与目录派生 | 会话库平铺，不按日期或项目分层 | 【真机】 |
 | 非项目桶 | —（无） | 【真机】 |
 
@@ -804,10 +804,10 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
-| 正文格式 | SQLite；`steps.step_payload` / `metadata` / `task_details` 是 **protobuf 二进制**。新库按 step_type 把正文放在不同子消息；早期版本在 protobuf 外壳里内嵌可读 JSON | 【真机】 |
-| 编码与加密 | 新库 protobuf：`step_payload` f1=step_type / f4=status / f5=metadata / f19=用户(f2=正文) / f20=助手(f1=正文,f3=thinking,f7=tool_call) / f140=工具输出；step_type 14=用户、15=助手、132/21=工具回执。老库内嵌 JSON：`{"step_index":N,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>…"}` 与 `{"step_index":N,"source":"MODEL","type":"PLANNER_RESPONSE","content":…}`。旧 `.pb` 加密不可读（熵 7.999，无 zstd/gzip/brotli 头，双副本仅约 0.4% 相同） | 【真机】 |
+| 正文格式 | SQLite（Hub 活库启用 WAL 日志模式且须置 `PRAGMA user_version = 1`；`user_version = 0` 会被 `language_server` 报 `trajectory db is not initialized` 并跳过）；`steps.step_payload` / `metadata` / `task_details` 是 **protobuf 二进制**。新库按 step_type 把正文放在不同子消息；早期版本在 protobuf 外壳里内嵌可读 JSON | 【真机】 |
+| 编码与加密 | 新库 protobuf：`step_payload` `f1=step_type` / `f4=status(3=DONE,5=CLEARED)` / `f5=metadata(f3=source: 4=USER_EXPLICIT, 2=MODEL, 5=SYSTEM)` / `f19=CortexStepUserInput`（`f2=user_response` 文本、`f3=TextOrScopeItem{f1:text}`，不可将 `f3` 写成裸字符串）/ `f20=助手`（`f1=正文,f3=thinking,f7=tool_call`）/ `f30=CortexStepCheckpoint`（`step_type=23`，上下文压缩边界：`f1=checkpoint_index`、`f5=session_summary`、`f9=intent_only`、`f11=included_step_index_start`、`f12=included_step_index_end`、`f24=render_latest_checkpoint`、`f19=user_requests` / `f30=captured_user_requests{f1:text}`）/ `f140=CortexStepGeneric`（`step_type=132` 时 `f1=args{f1:key,f2:val}`、`f2=GenericStepResult{f1:result}`）；`metadata.f20=SourceTrajectoryStepInfo`（`f1=trajectory_id,f2=step_index,f3=metadata_index,f4=cascade_id`，`cascade_id` 在 `f4` 而非 `f2`）。step_type 14=用户、15=助手、23=检查点（压缩边界）、132/21=工具回执。老库内嵌 JSON 与旧 `.pb` 加密 结论（熵 7.999，无 zstd/gzip/brotli 头，双副本仅约 0.4% 相同）不变 | 【源码】／【真机】 |
 | 压缩与多帧 | —（无） | 【真机】 |
-| 解码要点 | 时间戳在 metadata.f1（秒 + 100ns ticks）；`gen_metadata` 同为 protobuf，未展开；旧 `.pb` 仅 FTS 表有片段文本 | 【真机】 |
+| 解码要点 | `metadata.f1` 等时间戳为标准 `google.protobuf.Timestamp`（`f1=秒` + `f2=纳秒 0..999_999_999`，与摘要库文本时间 7 位小数同源，非 100ns ticks）；`f140` 优先提取 `CortexStepGeneric.f2.f1` 输出正文；`step_type=23` 仅 `status=3` 且 `intent_only` 为假且 `session_summary` 非空时构成上下文压缩边界（`status=5` 为已清理旧检查点，初始步 `intent_only=true` 仅记录用户意图不作压缩边界）；`gen_metadata` 同为 protobuf，未展开；旧 `.pb` 仅 FTS 表有片段文本 | 【源码】／【真机】 |
 
 ### V6 数据结构
 
@@ -847,20 +847,32 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 - `PRIMARY KEY ('trajectory_id')`
 
 
+**表 `trajectory_metadata_blob`**（2 列）
+
+| 列 | 类型 | 约束 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `id` | `TEXT` | PK | `'main'` | 固定 `'main'` |
+| `data` | `BLOB` | — | — | `CortexTrajectoryMetadata` protobuf |
+
+表级约束：
+
+- `PRIMARY KEY ('id')`
+
+
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
-| 存储实体 | 关键表 / 列：`steps.step_payload`（步骤二进制）、`metadata`、`task_details`、`trajectory_meta`（元数据），逐列结构见下方表结构 | 【真机】 |
-| 关键列与约束 | steps 二进制容器无安全构造路径：内部不变量未文档化，宿主侧不提供明文写入入口 | 【源码】 |
-| 标题落点 | —（`trajectory_meta` 无名称列） | 【真机】 |
+| 存储实体 | 关键表 / 列：`steps.step_payload`（步骤二进制）、`metadata`、`task_details`、`trajectory_meta`、`trajectory_metadata_blob`（工作区与根元信息 protobuf），逐列结构见下方表结构 | 【真机】 |
+| 关键列与约束 | 已从 `language_server` 二进制描述符实证步骤与摘要 protobuf 字段契约；Hub 会话库必须设置 `PRAGMA user_version = 1` 且写齐 `steps` / `trajectory_meta` / `trajectory_metadata_blob`（`id='main'`） | 【源码】／【真机】 |
+| 标题落点 | 标题不在会话单库内，落在摘要库 `conversation_summaries.title`、`raw_summary.f1` / `f15.f1`、`conversations_fts`（`chunk_index = -1` 元数据行）及 `<hub根>/annotations/<id>.pbtxt`（`title:"..."`） | 【真机】 |
 
 ### V7 可见性与索引契约
 
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
-| 列表来源 | CLI：`conversations/` 目录枚举 + `history.jsonl`；桌面 Hub：`conversation_summaries.db`（侧栏唯一列表源） | 【真机】 |
-| 打开正文依赖 | CLI cwd 来自 `history.jsonl` 的 `workspace`；Hub cwd 来自摘要库 `workspace_uris` 或会话库 `trajectory_metadata_blob` | 【真机】 |
-| 标题裁决 | Hub 摘要库 `title` 列；CLI 无标题实体 | 【真机】 |
-| 缺字段后果 | —（未见登记） | 【真机】 |
+| 列表来源 | CLI：`conversations/` 目录枚举 + `history.jsonl`；桌面 Hub：磁盘主表 `conversation_summaries.db`（`PRAGMA user_version = 3`，WAL）+ 运行时内存与快照缓存 `agyhub_summaries_proto.pb`（`reconcile` 校验并恢复摘要） | 【源码】／【真机】 |
+| 打开正文依赖 | CLI cwd 来自 `history.jsonl` 的 `workspace`；Hub 需同时具备有效会话库（`user_version >= 1`）、摘要行与注解文件：`raw_summary` 存 `CascadeTrajectorySummary` protobuf（含 `f1=title, f2=step_count, f3/f7/f10=Timestamp, f4=trajectory_id, f5=status, f9=workspaces, f15=annotations, f16=last_user_input_step_index, f17=trajectory_metadata, f22=4`），`last_user_input_step_index` 指向最后一条用户输入步（`step_type=14`）索引（无则 `-1`）；`conversations_fts` 每会话含一条 `chunk_index = -1` 元数据行（纳秒 `last_modified_time`/`last_step_created_at`、标题、工作区目录末段）与 `0..N` 文本分片行（时间戳置 `0`）；Hub 界面在常规视图下隐藏 `step_type=23`（仅调试模式展开），`language_server` 构造模型上下文时从最新有效检查点起算并跳过更早步骤，检查点摘要不进入 `conversations_fts.user_body` | 【源码】／【真机】 |
+| 标题裁决 | Hub 摘要库 `title` 列、`raw_summary`（`f1` / `f15.f1`）与 `<hub根>/annotations/<id>.pbtxt`（`title:"..."` + `last_user_view_time:{...}`）；`reconcile` 以 `annotations/<id>.pbtxt` 为注解权威，缺 `title` 时会将摘要行 `title` 与 `raw_summary.f15.f1` 清空；CLI 无标题实体 | 【真机】 |
+| 缺字段后果 | 会话库 `user_version = 0` 时 `language_server` 报 `trajectory db is not initialized` 并在 `reconcile` 与列表阶段跳过；`raw_summary` 缺失或 `conversation_id` 非带连字符 UUID 会阻碍摘要同步；运行中外部写盘在进程内存未触发 `reconcile` 刷新前可能需要重载宿主才能在侧栏刷新 | 【源码】／【真机】 |
 
 ### V8 项目与工作区归属
 
@@ -876,7 +888,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
-| 时间戳 | 步骤 metadata.f1（秒 + 100ns ticks）；Hub 摘要库另有 `last_modified_time` / `last_user_input_time` | 【真机】 |
+| 时间戳 | 步骤 `metadata.f1` 与摘要 protobuf 均用标准 `google.protobuf.Timestamp`（`f1=秒` + `f2=纳秒`）；Hub 摘要库文本时间列用 7 位小数 UTC（`YYYY-MM-DD HH:MM:SS.fffffff+00:00`） | 【源码】／【真机】 |
 | 多副本与去重 | 独立 IDE 与升级备份是同一批 12 个 `.pb` 的拷贝（同 ID、字节相同率仅 0.4%）；读侧按 `conversation_id` 跨根去重，Hub 优先 | 【真机】 |
 | 子代理与特殊会话 | `parent_conversation_id` / `nesting_depth`（摘要库）记录父子会话；每会话一个 db | 【真机】 |
 | 宿主迁移机制 | 桌面 Hub 的 IDE Wizard 会把 `antigravity/` 拷到 `antigravity-ide/` 与 `antigravity-backup/` | 【真机】日志 |
@@ -893,7 +905,8 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 独立 IDE | `~/.gemini/antigravity-ide/conversations/` 只有 12 个旧 `.pb`，根目录冻结在 2026-08-27 的 IDE Wizard 拷入时间 | 【真机】 |
 | 升级备份 | `~/.gemini/antigravity-backup/conversations/` 同为 12 个旧 `.pb`，与 IDE 侧同 ID | 【真机】 |
 | 加密结论 | 旧 `.pb` 每文件随机密钥加密（熵 7.999、双副本仅 0.4% 相同、±21 字节差），无 zstd/gzip/brotli 头，正文不可读；新 `.db` 未加密 | 【真机】 |
-| 写入落点 | 只写 Hub：正文库 + 摘要库双写；写 CLI 不会出现在 Hub 侧栏 | 【真机】 |
+| 写入落点 | 只写 Hub：正文库（置 `user_version = 1` + WAL）+ 摘要库（含 `raw_summary` protobuf）双写；写 CLI 不会出现在 Hub 侧栏 | 【源码】／【真机】 |
+| 全局技能根 | `~/.gemini/config/skills/<name>/SKILL.md`（与 `plugins/`、`config.json`、`hooks.json`、`mcp_config.json` 同在 `~/.gemini/config/`；`~/.gemini/antigravity/` 是 Hub 运行时数据根，不是用户技能根） | 【源码】／【真机】 |
 
 ---
 
@@ -1048,8 +1061,8 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
-| 列表来源 | 侧栏归属由 `.codex-global-state.json` 注册表登记，线程由 `state_<N>.sqlite` 的 `threads` 表索引。宿主迁移器对缺线程行的外部 rollout 报 `missing_sqlite_metadata`。注册表需读-改-写并保留未知键。 | 【真机】 |
-| 打开正文依赖 | 非项目：`projectless-thread-ids`（**顶层**）含该 id、`thread-workspace-root-hints[id]` = 桶根字符串、`thread-projectless-output-directories[id]` = `<会话目录>/outputs`（后两者在 **owner 分区键** `electron-owner-value:<key>:<ownerId>` 下，顶层裸键宿主**读不到**），**不**挂 `thread-project-assignments`；项目：`thread-project-assignments[id]` = `{projectKind:"local", projectId}`、`local-projects[projectId]` = `{id, name, rootPaths:[repo根], createdAt, updatedAt}`、projectId 进 `project-order`（这两项**仍在顶层**） | 【真机】键结构 ／【源码】宿主 storageKey→a6 只解析 owner 空间键 |
+| 列表来源 | 侧栏归属由 `state_<N>.sqlite`（`threads`、`projects`、`project_roots`）与 `.codex-global-state.json` 注册表共同索引。宿主迁移器对缺线程行的外部 rollout 报 `missing_sqlite_metadata`。注册表需读-改-写并保留未知键。 | 【真机】 |
+| 打开正文依赖 | 非项目：`projectless-thread-ids`（**顶层**）含该 id、`thread-workspace-root-hints[id]` = 桶根字符串、`thread-projectless-output-directories[id]` = `<会话目录>/outputs`（后两者在 **owner 分区键** `electron-owner-value:<key>:<ownerId>` 下，顶层裸键宿主**读不到**），**不**挂 `thread-project-assignments`；项目：新版写入 `state_<N>.sqlite` 的 `projects` + `project_roots`（按安装共享），兼容层写入 `thread-project-assignments[id]` = `{projectKind:"local", projectId}`、`local-projects[projectId]` = `{id, name, rootPaths:[repo根], createdAt, updatedAt}`、projectId 进 `project-order` | 【真机】键结构 ／【源码】宿主 storageKey→a6 只解析 owner 空间键 |
 | 标题裁决 | 线程库优先使用 `threads.name`，其次使用 `threads.title`。`name` 保存宿主手动改名。 | 【真机】 |
 | 缺字段后果 | 宿主列表是否按 `creator_user_id` 过滤（决定切账号后旧会话是否可见） | 【待证 待证-codex-1】 |
 
@@ -1059,9 +1072,9 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | --- | --- | --- |
 | 项目判定 | `session_meta` 有 `git` 键 + `thread-project-assignments` 归属为项目；非项目判据为「无 `git` 键」或 cwd 命中 `~/Documents/Codex` | 【真机】 |
 | 会话归属键 | `thread-project-assignments[id]` = `{projectKind:"local", projectId}`（注册表键控；正文 `session_meta` 只有 `git` 信号） | 【真机】 |
-| 项目注册表 | `local-projects[projectId]` = `{id, name, rootPaths:[repo根], createdAt, updatedAt}`；projectId 进 `project-order`；`local-projects` 按安装共享，与账号无关 | 【真机】 |
+| 项目注册表 | 新版在 `state_<N>.sqlite` 的 `projects` + `project_roots`（按 `path` 绑定目录与项目，安装共享）；兼容旧注册表 `local-projects[projectId]` = `{id, name, rootPaths:[repo根], createdAt, updatedAt}` 与 `project-order`，均与账号无关 | 【真机】 |
 | 非项目会话 | 非项目线程挂 `projectless-thread-ids`（顶层）+ `thread-workspace-root-hints[id]`（= 桶根字符串）+ `thread-projectless-output-directories[id]`（= `<会话目录>/outputs`）—— 后两者落在 **owner 分区键** `electron-owner-value:<key>:<ownerId>` 下，`<ownerId>` = `electron-renderer-content-owner` 记的当前账户（或注册表里唯一的 owner 空间）；**不**挂 assignments；桶 `~/Documents/Codex/<YYYY-MM-DD>/<slug>/` | 【真机】键结构 ／【源码】宿主只解析 owner 空间键 |
-| 项目显示名 | `local-projects[*].name` | 【真机】 |
+| 项目显示名 | `projects.name`（库）或 `local-projects[*].name`（旧注册表） | 【真机】 |
 
 ### V9 元数据与特殊会话
 
@@ -1091,9 +1104,9 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
 | 登录态落点 | `storage/skeleton/account-snapshot.json → primary.uid`（当前登录 uid 的唯一权威来源） | 【真机】 |
-| 账号分区 | —（`workspaces` / `workspace_trust_decisions` / `projects/<slug>` 按安装共享；唯一账号维度是 `sessions.user_id` 列） | 【真机】 |
-| 会话账号字段 | `sessions.user_id`（不能凭空造：宿主自己的行来自当前登录） | 【真机】 |
-| 切换账号影响 | 切换账号只改 `sessions.user_id` 一列；其余共享实体不受影响 | 【真机】 |
+| 账号分区 | 新版 `spaces`（含 `user_id`、`device_id`、`primary_folder_path`）与 `sessions.user_id` 均按账号分区；`spaces` 通过 `sessions.space_id` 决定项目归属，不同账号对同一目录各自维护独立 `spaces` 行；`projects/<slug>` 与 `workspaces` / `workspace_trust_decisions` 按安装共享 | 【真机】【源码】 |
+| 会话账号字段 | `sessions.user_id`（不能凭空造：宿主自己的行来自当前登录）；新版项目会话同时由 `sessions.space_id → spaces.id` 绑定目标账号的本地活动空间 | 【真机】【源码】 |
+| 切换账号影响 | 改 `sessions.user_id`；若库含 `spaces` 表与 `sessions.space_id` 列，本地项目会话须同步把 `sessions.space_id` 重绑到目标账号对应 `cwd` 与 `device-id` 的 active 空间，目标账号无该项目时按宿主契约补建 `spaces` 与 `space_folders` 行（非项目会话与无 `spaces` 表老库不动空间） | 【真机】【源码】 |
 
 ### V3 目录与库全貌
 
@@ -1103,7 +1116,8 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 <home>/.workbuddy/                       # 国际版：.workbuddy-ai/
 ├── projects/<slug>/                      # 会话正文：按 cwd 派生的项目桶
 │   └── <sessionId>.jsonl                 # 一会话 = 一个 JSONL 事件流
-├── workbuddy.db                          # 会话索引库：sessions / workspaces / ...
+├── workbuddy.db                          # 会话索引库：sessions / spaces / workspaces / ...
+├── device-id                             # 本机设备 ID（spaces.device_id 来源）
 ├── workspace-display-names.json          # 工作区显示名
 ├── edge-sync-mapping-v4.db               # 边缘同步映射
 ├── .workbuddy-sqlite-migrations/ .migration-history/  # 宿主自身的库迁移记录
@@ -1209,6 +1223,35 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | `path` | `TEXT` | PK | — | 项目内相对路径 |
 | `last_opened_at` | `INTEGER` | NOT NULL | — | — |
 
+**表 `spaces`**（新版项目空间主表，按 `user_id` / `transport` / `device_id` 分区）
+
+| 列 | 类型 | 约束 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `id` | `TEXT` | PK | — | 空间 UUID |
+| `user_id` | `TEXT` | NOT NULL | — | 所属账号 uid |
+| `device_id` | `TEXT` | NOT NULL | — | 所属设备 ID（取 `<root>/device-id` 小写去空白） |
+| `name` | `TEXT` | NOT NULL | — | 项目显示名（先查 `workspace-display-names.json`，否则目录末段；同账号重名追加 ` (2)`） |
+| `primary_folder_path` | `TEXT` | — | — | 主目录归一化路径 |
+| `create_folder_path` | `TEXT` | — | — | 建空间时目录 |
+| `pinned` | `INTEGER` | NOT NULL | `0` | 置顶标记 |
+| `sort_order` | `INTEGER` | — | — | 排序序号 |
+| `status` | `TEXT` | NOT NULL | `'active'` | 状态 |
+| `transport` | `TEXT` | NOT NULL | `'local'` | 传输层 |
+| `conversation_origin` | `TEXT` | — | — | 会话来源标记 |
+| `deleted_at` | `INTEGER` | NOT NULL | `-1` | 软删标记（`< 0` 或 `NULL` 为未删除） |
+| `created_at` | `INTEGER` | NOT NULL | — | 创建毫秒时间戳 |
+| `updated_at` | `INTEGER` | NOT NULL | — | 更新毫秒时间戳 |
+| `source_kind` | `TEXT` | — | — | `'seed'` / `'user'` |
+| `last_activity_at` | `INTEGER` | — | — | 最近活动毫秒时间戳 |
+
+**表 `space_folders`**（空间关联目录，PK `(space_id, path)`）
+
+| 列 | 类型 | 约束 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| `space_id` | `TEXT` | NOT NULL | — | 关联 `spaces.id` |
+| `path` | `TEXT` | NOT NULL | — | 关联目录归一化路径 |
+| `sort_order` | `INTEGER` | NOT NULL | `0` | 目录顺序 |
+
 
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
@@ -1230,8 +1273,8 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
 | 项目判定 | cwd 形态命中 `<home>/WorkBuddy[ AI]*/<四种代际叶子>` 为非项目；`is_playground=1` 只作新版辅助 | 【真机】 |
-| 会话归属键 | `sessions.project_id` 存在但不作为项目名来源；新版以 `sessions.space_id → spaces.id` 作为侧栏项目页的过滤键，项目会话的 `space_id` 必须为宿主已登记且 `status='active'` 的空间，留 NULL 时正文与索引都在、但项目下不显示。旧版宿主没有 `spaces` 表 / `space_id` 列时不适用，按目录与 cwd 判定即够 | 【真机】【源码】 |
-| 项目注册表 | —（目录即项目；`workspaces` 表以 `path` 为主键、与 session 无外键，按安装共享）。**项目键的目录形态 = 小写盘符**（宿主记自己的 cwd，本机 46/47 条实测，与 claude/pi 的大写相反）：与宿主记法不一致 → 另一个 `projects/<slug>` 目录 → 侧栏两个同名项目 | 【真机】 |
+| 会话归属键 | `sessions.project_id` 存在但不作为项目名来源；新版以 `sessions.space_id → spaces.id` 作为侧栏项目页的过滤键，项目会话的 `space_id` 必须命中目标账号自己已登记且 `status='active'`、`transport='local'`、`device_id` 匹配的活动空间，留 NULL 或指到别的账号空间时正文与索引都在、但目标账号项目下不显示。旧版宿主没有 `spaces` 表 / `space_id` 列时不适用，按目录与 cwd 判定即够 | 【真机】【源码】 |
+| 项目注册表 | 新版为按 `user_id` + `device_id` 分区的 `spaces` + `space_folders`（优先比对 `primary_folder_path`、其次 `space_folders.path`，两者均空时回退 `create_folder_path`）；旧版与兼容性辅助为 `workspaces` 表（以 `path` 为主键、与 session 无外键，按安装共享）。**项目键的目录形态 = 小写盘符**（宿主记自己的 cwd，与 claude/pi 的大写相反）：与宿主记法不一致 → 另一个 `projects/<slug>` 目录 → 侧栏两个同名项目 | 【真机】【源码】 |
 | 非项目会话 | `<home>/WorkBuddy[ AI]/<hyphen6>` 形态的独立子目录（每会话一个） | 【真机】 |
 | 项目显示名 | UI 的「Rename Workspace」只改显示名、不改目录（宿主原文 `Only the display name changes. The actual folder path will stay the same.`），结果写 `<root>/workspace-display-names.json`，键为规范化路径 | 【真机】 |
 
@@ -1774,7 +1817,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | --- | --- | --- |
 | 项目判定 | `directory` 命中 `~/.zcode/workspace` 或 `~/ZCodeProject`；CLI 库没有 project 表、无 git 信号，目录是唯一判据 | 【真机】 |
 | 会话归属键 | `session.directory` 派生 `project_id`（`proj_` + slugify，见 V3）；列表库 `tasks.workspace_key` 从 `session.directory` 反查 | 【真机】 |
-| 项目注册表 | `v2/tasks-index.sqlite` → `projects.name`（`tasks.task_id` = 会话 id；无任务行时按 `project_roots.root_path` 最长前缀匹配） | 【真机】 |
+| 项目注册表 | `v2/tasks-index.sqlite` → `projects`（`project_id, host_id, name`）+ `project_roots`（`project_id, root_path`）；`tasks.project_id` 与 `tasks.root_path` 直接指向对应项目行 | 【真机】 |
 | 非项目会话 | `~/.zcode/workspace/default`（shared 形态） | 【真机】 |
 | 项目显示名 | `projects.name` | 【真机】 |
 
@@ -3248,11 +3291,11 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 2. opencode-v2 | `ses` 开头（裸 uuid 会编码失败） | `session_v2` 行 + `session_message` 行 + `event_sequence` 行（消息 seq 计数器，缺它宿主续写会撞 seq 唯一索引），`project_id` 须命中真实 `project` 行；user 消息的 `files[]` 须是 `Prompt.FileAttachment`（`data`/`mime`/`source` 齐全） | 服务端过滤任何不合规行即整页 500（严格 schema 校验） | 【源码】 严格校验：不合规行报 500，不存在「静默忽略」 |
 | 3. claude | uuid | `projects/<slug>/<sessionId>.jsonl` 追加事件行（`uuid` / `parentUuid` 链、`sessionId`、`cwd`） | 追加须接在末行 `uuid` 之后（`parentUuid` 线性续接） | 【真机】 未知 `type` 行宿主忽略（见 §3 V6） |
 | 4. pi | uuid（内嵌文件名 `<ISO>_<id>.jsonl`） | `sessions/<slug>/<ISO>_<id>.jsonl`（首行 `session` 头） | —（单一文件即全部） | 【待证 待证-pi-1】 未知事件行的容忍性未取证 |
-| 5. antigravity | 不可写（steps 二进制无安全构造路径） | — | — | — |
-| 6. codex | uuid（`rollout-<ISO>-<uuid>.jsonl`） | rollout 文件 + `.codex-global-state.json` 读-改-写（注册表是可见性硬前置；路径提示两键须落 owner 分区键 `electron-owner-value:<key>:<ownerId>`，顶层裸键宿主读不到） | 追加进 `.jsonl.zst` 需整帧解压→追加→重压一帧→原子替换 | 【待证 待证-codex-2】 rollout 对未知事件行的容忍性未取证 |
+| 5. antigravity | 标准 36 位带连字符 UUID | Hub `conversations/<uuid>.db`（置 `user_version = 1` + WAL，`steps` / `trajectory_meta` / `trajectory_metadata_blob`）+ `conversation_summaries.db`（含 `raw_summary` 的 `CascadeTrajectorySummary` protobuf + `conversations_fts` 的 `chunk_index=-1/0` 两层索引）+ `annotations/<uuid>.pbtxt`（`title` 防 `reconcile` 清空） | 同库 `steps` 追加 `idx` 并同步更新 `trajectory_metadata_blob`、`annotations/<uuid>.pbtxt` 与摘要行；运行中进程缓存刷新前侧栏可能需重载触发 `reconcile` | 【源码】／【真机】 `language_server` 描述符实证 & `trajectory db is not initialized` 校验（老库结构/未知字段不原地改写） |
+| 6. codex | uuid（`rollout-<ISO>-<uuid>.jsonl`） | rollout 文件 + `state_<N>.sqlite`（`threads` / `projects` / `project_roots`）+ `.codex-global-state.json` 读-改-写（路径提示两键须落 owner 分区键 `electron-owner-value:<key>:<ownerId>`，顶层裸键宿主读不到） | 追加进 `.jsonl.zst` 需整帧解压→追加→重压一帧→原子替换 | 【待证 待证-codex-2】 rollout 对未知事件行的容忍性未取证 |
 | 7–8. workbuddy-cn / workbuddy-intl | uuid | jsonl 正文 + `sessions` 表行（缺一不可，见 §7 V7）；新版有 `spaces` 表时，项目会话的 `sessions.space_id` 还须命中 active 空间，否则项目页不列（见 §8 V8） | 索引行缺失或落后则侧栏不列；`space_id` 留 NULL 则项目页不列 | 【待证 待证-workbuddy-1】 未知事件行的容忍性未取证 |
 | 9–10. qoder-cn / qoder-intl | 会话 id（CLI jsonl 文件名） | CLI jsonl + `chat_sessions` 行 + `chat_session_messages` 投影（`workspace_id` 须命中 `workspaces`） | 旧代 `local.db` 密文不可写 | 【待证 待证-qoder-1】 未知事件行的容忍性未取证 |
-| 11. zcode | `sess_<uuid>`（宿主校验正则） | 正文库 `session` / `message` / `part` 行 + 列表库 `tasks` 行（两库缺一不可） | 只写正文库不会出现在侧栏 | 【待证 待证-zcode-2】 未知 `session_entry` 行 / 列表库行的容忍性未取证 |
+| 11. zcode | `sess_<uuid>`（宿主校验正则） | 正文库 `session` / `message` / `part` 行 + 列表库 `tasks` / `projects` / `project_roots` 行（两库缺一不可） | 只写正文库不会出现在侧栏 | 【待证 待证-zcode-2】 未知 `session_entry` 行 / 列表库行的容忍性未取证 |
 | 12. mimo | uuid | `session` 行 + `message` / `part` 行（`project_id` 由 id 文件契约解析） | 自动导入表会话被宿主排除 | 【待证 待证-mimo-1】 未知部件行的容忍性未取证 |
 | 13. minimax | session id | `local_runtime_sessions` 行（六硬门全过）+ `messages.jsonl` + `manifest.json` | `columnar_version<>3` 时 `decodeSessionRow` 直接 throw | 【待证 待证-minimax-2】 未知行 / 未知 `session_kind` 的容忍性未取证 |
 | 14. dsh | uuid（会话目录名） | `sessions/<slug>/<会话目录>/session.v4.jsonl.zstd`（多帧 zstd 追加一帧一事件） | —（无索引库，目录即列表） | 【待证 待证-dsh-2】 未知事件行的容忍性未取证 |

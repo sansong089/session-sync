@@ -17,7 +17,7 @@ import { ACCOUNT_MODEL, PARTITIONED_VARIANTS, describeAccounts, accountModelOf }
 import { planSwitch, executeSwitch } from '../src/switch.mjs';
 import { getWriter } from '../src/writers/index.mjs';
 
-const BIN = path.join(import.meta.dirname, '..', 'bin', 'session-sync.mjs');
+const BIN = path.join(import.meta.dirname, '..', 'bin', 'ai-session-import.mjs');
 const KINDS = new Set(['partition', 'single-account', 'none']);
 // 证据里必须出现「去哪看的」——路径、库名、键名之一，不能只写一句结论
 const EVIDENCE_SHAPE = /(~|%APPDATA%|%LOCALAPPDATA%|\.sqlite|\.db|\.json|\.yaml|sessions\/|leveldb|state_|chat_sessions|workspaces)/i;
@@ -141,7 +141,7 @@ test('describeAccounts 不猜当前登录账号：CodeBuddy IDE 必须报 curren
 test('detect/list 之外新增的两个命令必须进 HELP 与未知命令提示', () => {
   const root = tmpHome('help');
   const help = cli(root, ['help']);
-  assert.match(help.out, /session-sync accounts /, help.out);
+  assert.match(help.out, /ai-session-import accounts /, help.out);
   assert.match(help.out, /switch-account/, help.out);
   const bad = cli(root, ['nope']);
   assert.match(bad.out, /accounts.*switch-account|switch-account/, bad.out);

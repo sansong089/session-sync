@@ -4,12 +4,14 @@
 //   node test/real-host/codebuddy-ide.mjs          # 镜像验收
 //   node test/real-host/codebuddy-ide.mjs --keep   # 保留沙箱目录便于人工翻库
 //
-// 验收口径（五道，全过才算「镜像级通过」）：
+// 验收口径（七道，全过才算「镜像级通过」）：
 //   1) 目标账号目录里出现 history/<md5(cwd)>/index.json 且列出这条（补 project 生效）
 //   2) 源账号索引不再列它、正文与 check-point/file-tree/plan-task 四个平行目录一起搬走
-//   3) 本工具读回的核心指纹逐轮等于搬前
-//   4) 重跑幂等：第二次是 already，目标文件 mtime 不变
-//   5) 负对照：不存在的 id 报 conversation-not-found 且沙箱树零改动
+//   3) 源侧零残留：只 move 不 copy，绝不留下第二份会话
+//   4) 会话历史正文逐字节不变（切账号是换挂载，不改正文）
+//   5) 本工具读回的核心指纹逐轮等于搬前
+//   6) 重跑幂等：第二次是 already，目标文件 mtime 不变
+//   7) 负对照：不存在的 id 报 conversation-not-found 且沙箱树零改动；跨 IDE 层（另一个 app）一律拒绝
 //   另：全程不碰真实 Data（真实树 hash 前后一致）
 //
 // 「宿主 UI 真能列出」这一腿不在本脚本里：CodeBuddy 没有 CLI oracle，
@@ -45,6 +47,29 @@ function treeHash(root) {
     }
   };
   walk(root, 0);
+  return crypto.createHash('sha256').update(parts.join('|')).digest('hex');
+}
+
+/** 从会话目录反推它所在的 IDE 层：Data/<user>/<ide>/<uid>/history/<md5>/<id> */
+function ideOfCopy(convDir) {
+  if (!convDir) return null;
+  const rel = path.relative(mirrorData, convDir).split(path.sep);
+  return rel.length >= 2 ? rel[1] : null;
+}
+
+/** 会话历史正文摘要：会话目录里的 index.json + messages/*（归属登记不算正文，不参与） */
+function convBodyHash(convDir) {
+  if (!convDir || !fs.existsSync(convDir)) return null;
+  const parts = [];
+  const walk = (dir, rel) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const p = path.join(dir, e.name);
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(p, r);
+      else if (r === 'index.json' || r.startsWith('messages/')) parts.push(`${r}:${crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')}`);
+    }
+  };
+  walk(convDir, '');
   return crypto.createHash('sha256').update(parts.join('|')).digest('hex');
 }
 
@@ -98,7 +123,23 @@ const plan = planSwitch(ctx, { variant: 'codebuddy-ide', ids: [pick.id], account
 const res1 = executeSwitch(ctx, plan, { apply: false, lock: false });
 check('dry-run 不写盘', treeHash(localAppData) === hashBeforePlan, JSON.stringify(res1[0]?.warnings ?? []));
 
-// 2) 真切
+// 2) 真切（先记下搬前正文摘要，落盘后逐字节比对）
+const allAccountRoots = [];
+for (const user of fs.readdirSync(mirrorData)) {
+  const uDir = path.join(mirrorData, user);
+  if (!fs.statSync(uDir).isDirectory()) continue;
+  for (const ide of fs.readdirSync(uDir)) {
+    const iDir = path.join(uDir, ide);
+    if (!fs.statSync(iDir).isDirectory()) continue;
+    allAccountRoots.push(iDir);
+    for (const uid of fs.readdirSync(iDir)) {
+      const p = path.join(iDir, uid);
+      if (fs.statSync(p).isDirectory()) allAccountRoots.push(p);
+    }
+  }
+}
+const srcConvDirBefore = allAccountRoots.filter((d) => path.basename(d) === srcUid).map((d) => path.join(d, 'history', wsKey, pick.id)).find((p) => fs.existsSync(p));
+const bodyBefore = convBodyHash(srcConvDirBefore);
 const plan2 = planSwitch(ctx, { variant: 'codebuddy-ide', ids: [pick.id], account: target });
 const [r] = executeSwitch(ctx, plan2, { apply: true, lock: false });
 check('切换成功返回', r.ok === true, JSON.stringify({ error: r.error, warnings: r.warnings }));
@@ -130,6 +171,10 @@ const listedDest = destAccountRoots.some((d) => {
 });
 check('目标账号出现这条正文（含补出的项目目录）', destConv.length > 0 && listedDest, `命中 ${destConv.length} 处，工作区索引登记=${listedDest}`);
 check('平行目录一起搬走（不只 history）', destConv.length >= 2, `目标 ${destConv.length} 个坐标 / 源残留 ${srcConv.length} 个`);
+check('源侧零残留：只 move 不 copy，没造出第二份会话', srcConv.length === 0, srcConv.length ? `源账号还留着 ${srcConv.length} 处：${srcConv.slice(0, 3).join(', ')}` : '源账号四个坐标都已清空');
+const destConvDir = destAccountRoots.map((d) => path.join(d, 'history', wsKey, pick.id)).find((p) => fs.existsSync(p));
+const bodyAfter = convBodyHash(destConvDir);
+check('会话历史正文逐字节不变（切账号只换挂载）', bodyBefore !== null && bodyBefore === bodyAfter, `${String(bodyBefore).slice(0, 12)} → ${String(bodyAfter).slice(0, 12)}`);
 const srcListed = destRoots.filter((d) => path.basename(d) === srcUid).some((d) => {
   const f = path.join(d, 'history', wsKey, 'index.json');
   try {
@@ -153,14 +198,28 @@ const [r2] = executeSwitch(ctx, planSwitch(ctx, { variant: 'codebuddy-ide', ids:
 check('重跑幂等（already 且不再写）', r2.ok === true && (!targetFile || fs.statSync(targetFile).mtimeMs === mtimeBefore), JSON.stringify({ action: r2.action, warnings: r2.warnings }));
 
 // 5) 负对照
+const hashBeforeNeg = treeHash(localAppData);
 const [neg] = executeSwitch(ctx, planSwitch(ctx, { variant: 'codebuddy-ide', ids: ['no-such-conversation-id'], account: target }), { apply: true, lock: false });
 check('负对照：不存在的 id 明确报错', neg.ok === false && /not-found/.test(String(neg.error)), String(neg.error));
+check('负对照：沙箱树零改动', treeHash(localAppData) === hashBeforeNeg);
+
+// 5b) 跨 app 一律拒绝（口径 1）：--ide 指向另一个 IDE 层不许搬
+const ideLayers = [...new Set(allAccountRoots.filter((d) => !/^[0-9a-f-]{36}$/i.test(path.basename(d))).map((d) => path.basename(d)))];
+const otherIde = ideLayers.find((i) => i !== ideOfCopy(srcConvDirBefore)) ?? null;
+if (otherIde) {
+  const hashBeforeCross = treeHash(localAppData);
+  const [cross] = executeSwitch(ctx, planSwitch(ctx, { variant: 'codebuddy-ide', ids: [pick.id], account: srcUid, ide: otherIde }), { apply: true, lock: false });
+  check(`跨 IDE 层（另一个 app）拒绝：${otherIde}`, cross.ok === false && /cross-app-refused/.test(String(cross.error)), String(cross.error));
+  check('跨 app 拒绝时一个字节都不写', treeHash(localAppData) === hashBeforeCross);
+} else {
+  console.log('[SKIP] 本机镜像只有一个 IDE 层，跨 app 拒绝这一腿无法在镜像里验证');
+}
 
 // 6) 真实树未被动
 check('真实 Data 全程零改动', treeHash(realData) === realHashBefore, `${realHashBefore.slice(0, 12)} → ${treeHash(realData).slice(0, 12)}`);
 
 console.log('\n未自动化的一腿（必须人工确认才算宿主验收通过）：');
-console.log('  1. 退出 CodeBuddy IDE，把上面镜像目录里的账号态当真机操作重做一遍（session-sync switch-account --into codebuddy-ide --id <id> --account <uid> --apply）');
+console.log('  1. 退出 CodeBuddy IDE，把上面镜像目录里的账号态当真机操作重做一遍（ai-session-import switch-account --into codebuddy-ide --id <id> --account <uid> --apply）');
 console.log('  2. 用目标账号登录打开该 IDE、打开该项目目录，看扩展日志是否出现 `Loaded N conversations from HistoryStorage`');
 console.log('  3. 历史面板里能看到这条会话、旧账号侧栏里不再出现它');
 

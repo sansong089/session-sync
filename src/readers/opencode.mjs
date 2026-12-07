@@ -10,7 +10,7 @@ import { provenanceFromObject, applyProvenanceToIR } from '../provenance.mjs';
 import { openDb, safeJson, tableExists, tableHasColumn, existingFiles, assembleTurns, deriveTitle, stripSystemInjections, inTimeRange, adoptSiblingIdentity, TOOL_RESULT_ONLY, TOOL_NULL_INPUT, opencodeSessionLabel, projectNameMap } from './base.mjs';
 import { classicListFromDb, classicReadFromDb } from './opencode-classic.mjs';
 import { legacyOpencodeId, isNativeOpencodeId, importedNativeId } from '../opencode-id.mjs';
-import { compactionInjectionKind, compactionSummaryText } from '../text.mjs';
+import { splitCompactionSegments } from '../text.mjs';
 
 // 候选库可能不止一个（env 指定的库 + XDG/ Roaming 默认库并存）：全部读，再由 listSessions 按 id 合并
 function dbFiles(ctx) {
@@ -75,24 +75,7 @@ function contentItems(content, ts) {
 
 function userTextItems(raw, ts) {
   const text = stripSystemInjections(raw);
-  if (!text) return [];
-  if (!text.startsWith('<') && compactionInjectionKind(text)) return [messageItem('user', text, ts, true)];
-  const items = [];
-  const wrapper = /(?:^|(?<=\n\n))(<(cb_summary|conversation_history_summary)>[\s\S]*?<\/\2>)(?=\n\n|$)/g;
-  const pushPlain = (start, end) => {
-    const body = text.slice(start, end).trim();
-    if (body) items.push(messageItem('user', body, ts));
-  };
-  let start = 0;
-  for (const match of text.matchAll(wrapper)) {
-    const body = compactionSummaryText(match[0]);
-    if (!body.trim()) continue;
-    pushPlain(start, match.index);
-    items.push(messageItem('user', body, ts, true));
-    start = match.index + match[0].length;
-  }
-  pushPlain(start, text.length);
-  return items;
+  return splitCompactionSegments(text).map((seg) => messageItem('user', seg.text, ts, seg.compact));
 }
 
 function listOne(file, opts = {}) {

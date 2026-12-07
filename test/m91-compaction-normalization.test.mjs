@@ -268,7 +268,7 @@ test('Codex create/append -> WorkBuddy native append preserves compact blocks an
 });
 
 for (const native of [false, true]) test('portable compaction NxN import keeps round-trip append and skip stable (' + (native ? 'native MiniMax' : 'legacy MiniMax') + ')', (t) => {
-  const variants = ['opencode', 'codex', 'workbuddy-cn', 'qoder-cn', 'minimax'];
+  const variants = ['antigravity', 'opencode', 'codex', 'workbuddy-cn', 'qoder-cn', 'minimax'];
   const { home, ctx } = setupHome();
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   if (native) ctx.env.SESSION_SYNC_MINIMAX_NATIVE = '1';

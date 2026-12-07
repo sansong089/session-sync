@@ -53,7 +53,7 @@ function dbFile(ctx, variant) {
  * 键与宿主的 normalizeWorkspacePathForCompare 同口径（正斜杠 + win32 小写）。
  * 没有改名记录 → 返回空 map，展示层回退目录末段（宿主默认标签同口径）。
  */
-function workspaceDisplayNames(ctx, variant) {
+export function workspaceDisplayNames(ctx, variant) {
   const map = new Map();
   const projects = projectsDir(ctx, variant);
   const file = projects ? path.join(path.dirname(projects), 'workspace-display-names.json') : null;

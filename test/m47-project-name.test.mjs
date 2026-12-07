@@ -22,7 +22,7 @@ import { mkOpencodeDb, mkMimoDb, mkZcodeDb, mkMinimaxDb } from './db-fixtures.mj
 import { sandboxEnv } from './matrix-home.mjs';
 import { readLocalStorage } from '../src/leveldb.mjs';
 
-const BIN = path.join(import.meta.dirname, '..', 'bin', 'session-sync.mjs');
+const BIN = path.join(import.meta.dirname, '..', 'bin', 'ai-session-import.mjs');
 
 function tmpRoot(tag) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `ss-m47-${tag}-`));

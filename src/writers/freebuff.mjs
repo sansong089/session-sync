@@ -149,7 +149,30 @@ export const freebuffWriter = {
     const project = path.basename(String(directory ?? '').replace(/[\\/]+$/, ''));
     if (!project) return { ok: false, warnings: ['cwd-required: 空落点无法搬迁 freebuff 会话'] };
     const r = relocateByTargetId(root, targetId, path.join(root, project, 'chats'), { ctx, variant: 'freebuff' });
-    return { ok: true, moved: r.moved, path: r.path, warnings: r.warning ? [r.warning] : [] };
+    const warnings = r.warning ? [r.warning] : [];
+    if (r.path) {
+      const rsFile = path.join(r.path, 'run-state.json');
+      const rsRes = readJsonStrict(rsFile);
+      if (rsRes.ok && rsRes.value && typeof rsRes.value === 'object') {
+        const prevSs = rsRes.value.sessionState && typeof rsRes.value.sessionState === 'object' ? rsRes.value.sessionState : {};
+        const prevFc = prevSs.fileContext && typeof prevSs.fileContext === 'object' ? prevSs.fileContext : {};
+        backupIfExists(rsFile, ctx, 'freebuff');
+        writeJsonFilePretty(rsFile, {
+          ...rsRes.value,
+          sessionState: {
+            ...prevSs,
+            fileContext: { fileTree: [], ...prevFc, projectRoot: String(directory), cwd: String(directory) },
+          },
+        });
+      }
+      try {
+        const reg = registerProject(ctx, directory, { refresh: false });
+        warnings.push(...(reg.warnings ?? []));
+      } catch {
+        warnings.push('project-register-failed: relocate 后 recent-projects.json 登记失败');
+      }
+    }
+    return { ok: true, moved: r.moved, path: r.path, warnings };
   },
 
   write(ctx, { session, targetId, mode, fromTurnIndex = 0, provenance, force = false }) {
@@ -227,8 +250,20 @@ export const freebuffWriter = {
     };
     writeJsonFilePretty(metaFile, meta);
 
-    const runState = runStateRes.value || {
-      sessionState: { fileContext: { projectRoot: session.cwd || '', cwd: session.cwd || '', fileTree: [] } },
+    const prevRunState = runStateRes.value && typeof runStateRes.value === 'object' ? runStateRes.value : {};
+    const prevSs = prevRunState.sessionState && typeof prevRunState.sessionState === 'object' ? prevRunState.sessionState : {};
+    const prevFc = prevSs.fileContext && typeof prevSs.fileContext === 'object' ? prevSs.fileContext : {};
+    const runState = {
+      ...prevRunState,
+      sessionState: {
+        ...prevSs,
+        fileContext: {
+          fileTree: [],
+          ...prevFc,
+          projectRoot: session.cwd || '',
+          cwd: session.cwd || '',
+        },
+      },
     };
     writeJsonFilePretty(runStateFile, runState);
 

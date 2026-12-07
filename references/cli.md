@@ -1,7 +1,7 @@
 # CLI 参考
 
-所有命令都通过 `node "<安装目录>/bin/session-sync.mjs" <子命令> [参数]` 调用。
-安装后路径通常是 `~/.agents/skills/session-sync/bin/session-sync.mjs`。
+所有命令都通过 `node "<安装目录>/bin/ai-session-import.mjs" <子命令> [参数]` 调用。
+安装后路径通常是 `~/.agents/skills/ai-session-import/bin/ai-session-import.mjs`。
 
 全局开关：`--json`（输出机器可读 JSON，放任意位置均可）。
 
@@ -10,7 +10,7 @@
 ## selftest
 
 ```
-session-sync selftest [--json]
+ai-session-import selftest [--json]
 ```
 
 环境与核心逻辑自检：Node 版本、`node:sqlite`、`node:zlib` 的 zstd、变体注册表、
@@ -24,7 +24,7 @@ uuid5/uuid7、身份派生确定性、round-trip 收敛、provenance round-trip�
 ## detect
 
 ```
-session-sync detect [--json] [--data-root <变体>=<目录>,...]
+ai-session-import detect [--json] [--data-root <变体>=<目录>,...]
 ```
 
 输出四项汇总：
@@ -50,7 +50,7 @@ session-sync detect [--json] [--data-root <变体>=<目录>,...]
 ## accounts
 
 ```
-session-sync accounts [--into <变体,...|auto>] [--json]
+ai-session-import accounts [--into <变体,...|auto>] [--json]
 ```
 
 **只读**。逐变体输出账号模型与本机实测到的账号，是 `switch-account` 的前置（36 位 uid 没人记得住）。
@@ -71,7 +71,7 @@ session-sync accounts [--into <变体,...|auto>] [--json]
 ## list
 
 ```
-session-sync list [--from <变体,...|auto>] [--since 7d] [--until 2026-10-01]
+ai-session-import list [--from <变体,...|auto>] [--since 7d] [--until 2026-10-01]
                   [--project <cwd子串>] [--id <会话ID,...>] [--limit N] [--include-subagents] [--include-empty] [--json]
 ```
 
@@ -110,7 +110,7 @@ minimax localStorage 的项目别名、opencode/mimo `project.name` → `worktre
 ## show
 
 ```
-session-sync show --from <变体> <会话ID> [--json]
+ai-session-import show --from <变体> <会话ID> [--json]
 ```
 
 以 IR 形式展示单个会话（轮次 + 条目类型）。条目类型：
@@ -125,7 +125,7 @@ session-sync show --from <变体> <会话ID> [--json]
 ## status
 
 ```
-session-sync status --from <变体,...> [--into <变体,...>]
+ai-session-import status --from <变体,...> [--into <变体,...>]
                     [--since/--until/--project/--limit/--id]
                     [--include-subagents] [--include-empty] [--json]
 ```
@@ -147,7 +147,7 @@ session-sync status --from <变体,...> [--into <变体,...>]
 ## import
 
 ```
-session-sync import --from <变体,...> [--into <变体,...>]
+ai-session-import import --from <变体,...> [--into <变体,...>]
                     [--since/--until/--project/--limit/--id]
                     [--cwd <目录>] [--account <id>] [--placement auto|project|bucket|cwd]
                     [--include-subagents] [--include-empty]
@@ -236,49 +236,54 @@ dry-run 一律 `0`（它本来就不写，报 `3` 会让探测脚本误判）。
 ## switch-account
 
 ```
-session-sync switch-account --into <变体,...> --id <会话id,...> --account <目标uid>
-                            [--ide <CodeBuddyIDE|VSCode>] [--cwd <目录>]
-                            [--keep-source] [--only-imported]
-                            [--apply | --dry-run] [--force]
+ai-session-import switch-account --into <变体> --id <会话id,...> --account <目标uid>
+                            [--ide <CodeBuddyIDE|VSCode>] [--only-imported]
+                            [--apply | --dry-run]
                             [--lock-timeout <ms>] [--no-lock] [--json]
 ```
 
-把**一条已存在的会话**换到另一个登录账号。与 `import --account` 是两件事：后者只决定「这次写入的新行归谁」，
+在**同一个 app 内部**把一条已存在的会话换挂到另一个登录账号。与 `import --account` 是两件事：后者只决定「这次写入的新行归谁」，
 本命令改的是宿主里已有数据的归属。
+
+两条硬口径（写侧与编排层都按它收敛）：
+
+1. **同一 app 内部。** `--into` 只接受**一个**变体，给多个直接 `cross-app-refused`（并指路 `import --from a --into b`）；
+   `codebuddy-ide` 的 `--ide` 指向另一个 IDE 层（CodeBuddyIDE ↔ VSCode 是两个 app）同样 `cross-app-refused`。a app → b app 是 `import` 的活。
+2. **纯挂载变化：只 move 不 copy，不改会话历史正文。** 账号是目录层的那家会**搬**会话目录，源侧必须清空（落盘后做 `source-residue` 校验），
+   绝不造出第二份会话；账号是列的那两家只 `UPDATE` 归属列。会话历史正文（CodeBuddy 的会话 `index.json` + `messages/*`、Codex 的 rollout / `.jsonl.zst`）
+   **一个字节都不改** —— 不重写、不解压重压。项目坐标沿用源副本那个 `md5(cwd)` 键，不按 `--cwd` 重算（换项目不是换账号）。
 
 - `--id` 必填。不给 id 就等于一次改整库的归属，这个口子不放开（批量请逐条确认）
 - 默认 dry-run；`--apply` 才写。整个变体在 `target:<变体>` 跨进程锁内执行，与 `import` 共用同一把锁
 - 身份不变：账号与目录一样，**绝不参与「是不是同一条会话」**，切换保持同一 targetId
 - 宿主原生会话（没有 session-sync 标记）也允许切，但逐条打 `foreign-switch-authorized` 审计行；
   只想动本工具导入过的会话加 `--only-imported`
-- `--keep-source`：在目标账号另建一份、源账号那一份保留（默认是搬走，源侧不再可见）
-- 目标账号已有同 id 时先比核心指纹：内容相同 → 收敛成一份（`converged`，重跑即 `already`）；
-  不同 → `content-diverged` 拒绝，两份都留着，`--force` 才替换（替换前备份目标）
-- 备份：**全部**落在 `<home>/.session-sync/backups/<变体>/`（写前快照按相对 home 的原路径镜像，一眼能对回是哪个文件）；只改列的没有文件可备份 →
-  写前把原值快照到 `<home>/.session-sync/backups/<变体>/switch-*.json`
+- 目标账号已有同 id → **无条件 `target-occupied` 拒绝**：不复制、不覆盖、不删任何一方。先决定保留哪一份，删掉另一份再切。
+  （因此**没有** `--keep-source`，也**没有** `--force`：复制会造出第二份会话，覆盖会毁掉目标账号那份历史。）
+- 备份：**全部**落在 `<home>/.session-sync/backups/<变体>/`（写前快照按相对 home 的原路径镜像，一眼能对回是哪个文件）；
+  这在宿主扫描根之外，不构成第二份会话。只改列的没有文件可备份 → 写前把原值快照到 `<home>/.session-sync/backups/<变体>/switch-*.json`
 
 按宿主动什么：
 
 | 变体 | 分区形态 | 写入动作 | 补 project |
 | --- | --- | --- | --- |
-| `codebuddy-ide` | 目录 `Data/<user>/<ide>/<uid>/` | 搬 `history/<md5>/` 正文 + `check-point`/`file-tree`/`plan-task` 同坐标平行目录，双向改工作区 `index.json` | **要**：目标账号没这个项目时按导入同一条路径补 `history/<md5>/index.json`（dry-run 预告 `[会补 project]`） |
-| `workbuddy-cn` / `workbuddy-intl` | 列 `sessions.user_id` | 单行 `UPDATE user_id`（`deleted_at` 行拒绝：`row-deleted`） | 不需要：`workspaces`/`projects` 按安装共享 |
-| `codex` | 列 + 头行 | rollout 首行 `session_meta.creator_*` + 线程库 `threads` 两列一起翻（`.jsonl.zst` 原地整帧重压） | 不需要：`local-projects` 按安装共享 |
+| `codebuddy-ide` | 目录 `Data/<user>/<ide>/<uid>/` | **搬** `history/<md5>/<convId>/`（正文 + `check-point`/`file-tree`/`plan-task` 同坐标平行目录），源侧清空；双向改工作区 `index.json`（索引，不是正文） | **要**：目标账号没这个项目时按导入同一条路径补 `history/<md5>/index.json`（dry-run 预告 `[会补 project]`） |
+| `workbuddy-cn` / `workbuddy-intl` | 列 `sessions.user_id` + 项目空间表 `spaces(user_id)` | `UPDATE sessions.user_id`（`deleted_at` 行拒绝：`row-deleted`）；新版项目会话同步重绑 `sessions.space_id` | **要**（新版含 `spaces` 表时）：目标账号没有这个项目时新建 `spaces` + `space_folders` 行并重绑 `space_id`（dry-run 预告 `[会补 project]`）；非项目与老库不补 |
+| `codex` | 列 `threads.creator_*` | **只改线程库 `threads` 两列**；rollout 历史正文（含 `.jsonl.zst`）一个字节不动；线程库没有该行 → `mount-row-absent` 拒绝（绝不退回改 rollout）；读侧归属以 `threads` 行为准 | 不需要：`local-projects` 按安装共享 |
 | 其余（qoder/minimax/mimo/zcode/dsh/freebuff/codebuddy/opencode） | `single-account` | 不写，回 `switch-unsupported` + 依据 + 替代路径 | — |
 
-- `--cwd`：CodeBuddy 的会话目录名是 md5，正文里又没有 `Workspace Folder` 注入时恢复不出项目 →
-  报 `cwd-required` 并要求补 `--cwd`，绝不造宿主不打开的目录
-- `--ide`：同一账号在 CodeBuddyIDE 与 VSCode 两层各有一套缓存时用它收窄
+- `--ide`：同一账号在 CodeBuddyIDE 与 VSCode 两层各有一套缓存时用它收窄；**只能选这条会话本来就在的那一层**，跨层一律拒绝
 - 写完的读回校验：`verify.readBack` 是重新 `list` 出来的归属；CodeBuddy 另有 `host-restart-needed`
   （外部改缓存不会推给宿主 UI，扩展日志 `Loaded N conversations from HistoryStorage` 才算生效）
-- Codex 会固定带 `state5-host-predicate-unmeasured`：宿主列表是否真按 `threads.creator_*` 过滤未取证
+- Codex 会固定带 `state5-host-predicate-unmeasured`（宿主列表是否真按 `threads.creator_*` 过滤未取证）
+  与 `rollout-untouched`（明说正文没动）
 
 ---
 
 ## verify
 
 ```
-session-sync verify --into <变体> <会话ID>
+ai-session-import verify --into <变体> <会话ID>
                     [--expect <变体>:<会话ID>] [--mode create|append|fork] [--strict]
 ```
 
@@ -293,7 +298,7 @@ session-sync verify --into <变体> <会话ID>
 ## repair
 
 ```bash
-session-sync repair --into minimax --id <session-id> [--apply]
+ai-session-import repair --into minimax --id <session-id> [--apply]
 ```
 
 按会话预览或修复 MiniMax 历史。对于原生导入，若活动链、工作区、来源及原发布 revision 都通过校验，`--apply` 可补缺失的宿主物化登记。旧标签转原生仍遵循原生写入的探针限制。
@@ -303,14 +308,14 @@ session-sync repair --into minimax --id <session-id> [--apply]
 ## install
 
 ```
-session-sync install [--host <变体,...>] [--root <路径>] [--cwd <项目目录>]
+ai-session-import install [--host <变体,...>] [--root <路径>] [--cwd <项目目录>]
                      [--dry-run] [--force] [--no-shared]
 ```
 
-- **共享根 `~/.agents/skills/session-sync/` 必装**（`--no-shared` 可跳过，但不推荐）
+- **共享根 `~/.agents/skills/ai-session-import/` 必装**（`--no-shared` 可跳过，但不推荐）
 - `--host` 省略 → 自动探测：为本机已安装且有 skill 目录的 agent 全部建桥
 - 桥接方式：在各家 `skills/<name>/SKILL.md` 写一份渲染后的 SKILL.md（CLI 路径指向共享根，单一事实源）
-- CodeBuddy：桥接写到 `~/.codebuddy/skills/session-sync/SKILL.md`。CodeBuddy Code CLI 与 IDE/插件共用该目录（主进程 `getUserSkillsDir()` 固定 `.codebuddy/skills`），`--host codebuddy` 装一次即可
+- CodeBuddy：桥接写到 `~/.codebuddy/skills/ai-session-import/SKILL.md`。CodeBuddy Code CLI 与 IDE/插件共用该目录（主进程 `getUserSkillsDir()` 固定 `.codebuddy/skills`），`--host codebuddy` 装一次即可
 - `--root` 覆盖共享根位置
 - `--cwd` 指定项目目录（Freebuff 的薄封装写在这里）
 - `--dry-run` 只报告不写
@@ -321,7 +326,7 @@ session-sync install [--host <变体,...>] [--root <路径>] [--cwd <项目目�
 ## uninstall
 
 ```
-session-sync uninstall [--host <变体,...>] [--purge]
+ai-session-import uninstall [--host <变体,...>] [--purge]
 ```
 
 移除桥接；`--purge` 同时删除共享根。

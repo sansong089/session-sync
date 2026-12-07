@@ -15,7 +15,7 @@ import { sandboxEnv } from './matrix-home.mjs';
 import { planImport } from '../src/import.mjs';
 import { parseUntilSpec } from '../src/util.mjs';
 
-const BIN = path.join(import.meta.dirname, '..', 'bin', 'session-sync.mjs');
+const BIN = path.join(import.meta.dirname, '..', 'bin', 'ai-session-import.mjs');
 
 function tmpRoot(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `ss-m44-${name}-`));
