@@ -71,11 +71,12 @@ ai-session-import accounts [--into <变体,...|auto>] [--json]
 ## list
 
 ```
-ai-session-import list [--from <变体,...|auto>] [--since 7d] [--until 2026-10-01]
+ai-session-import list [--from <变体,...|auto> | --from-dir <目录> [--origin <变体,...>]]
+                  [--since 7d] [--until 2026-10-01]
                   [--project <cwd子串>] [--id <会话ID,...>] [--limit N] [--include-subagents] [--include-empty] [--json]
 ```
 
-列出源会话（**默认不列 0 轮会话**，`--include-empty` 才显示）。`--from` 省略 = **全部变体**（未安装的自然为 0 条）；`--from auto` = 只取本机探测到数据的变体。`--limit` 是全局条数上限（按 `updatedAt` 倒序截断）。
+列出源会话（**默认不列 0 轮会话**，`--include-empty` 才显示）。`--from` 省略 = **全部变体**（未安装的自然为 0 条）；`--from auto` = 只取本机探测到数据的变体；改用 `--from-dir <目录>` 时扫描导出文件夹内的 `.session.json`（与 `--from` 互斥，可用 `--origin <变体,...>` 按原始变体筛选，详见 [`folder-sync.md`](folder-sync.md)）。`--limit` 是全局条数上限（按 `updatedAt` 倒序截断）。
 
 输出列：`时间 / 变体 / 标题 / 所属项目 / 会话ID / 轮次 [scope][acct][match][来源][archived]`。
 **所属项目只显示项目名**（宿主自己的项目名协议：qoder `workspaces.name`、codex 注册表 `local-projects[*].name`、
@@ -103,7 +104,7 @@ minimax localStorage 的项目别名、opencode/mimo `project.name` → `worktre
 - `--project` 与 `--since/--until` 是**与**关系：只导「该工作区里、且在该时间段内」的会话。
 
 轮次后带 `~` 表示该数字来自采样（大文件不全量解析）；标题带 `(degraded)` 表示该会话只能读到元数据。
-带 `[archived]` 的行**只出现在 list**：归档会话一律不进导入候选（无开关）。
+带 `[archived]` 的行**只出现在 list**：`import` 一律不把归档会话纳入导入候选；`export` 默认同样跳过，仅显式加 `--include-archived` 时才导出。
 
 ---
 
@@ -111,6 +112,7 @@ minimax localStorage 的项目别名、opencode/mimo `project.name` → `worktre
 
 ```
 ai-session-import show --from <变体> <会话ID> [--json]
+ai-session-import show --from-dir <目录> <bundleId|sourceId> [--json]
 ```
 
 以 IR 形式展示单个会话（轮次 + 条目类型）。条目类型：
@@ -125,7 +127,7 @@ ai-session-import show --from <变体> <会话ID> [--json]
 ## status
 
 ```
-ai-session-import status --from <变体,...> [--into <变体,...>]
+ai-session-import status [--from <变体,...> | --from-dir <目录> [--origin <变体,...>]] [--into <变体,...>]
                     [--since/--until/--project/--limit/--id]
                     [--include-subagents] [--include-empty] [--json]
 ```
@@ -147,13 +149,15 @@ ai-session-import status --from <变体,...> [--into <变体,...>]
 ## import
 
 ```
-ai-session-import import --from <变体,...> [--into <变体,...>]
+ai-session-import import [--from <变体,...> | --from-dir <目录> [--origin <变体,...>]] [--into <变体,...>]
                     [--since/--until/--project/--limit/--id]
                     [--cwd <目录>] [--account <id>] [--placement auto|project|bucket|cwd]
                     [--include-subagents] [--include-empty]
                     [--apply | --dry-run] [--force]
                     [--lock-timeout <ms>] [--no-lock] [--json]
 ```
+
+> 注：`--from-dir` 与 `--from` 互斥；包内按原始变体筛选使用 `--origin`，详见 [`folder-sync.md`](folder-sync.md)。
 
 参数语义同 `status`。差别是**可以真正写盘**：
 
@@ -280,11 +284,34 @@ ai-session-import switch-account --into <变体> --id <会话id,...> --account <
 
 ---
 
+## export
+
+> 规范与身份/收敛契约详见 [`folder-sync.md`](folder-sync.md)。
+
+```
+ai-session-import export --to <目录> [--from <变体,...|auto>]
+                    [--since/--until/--project/--limit/--id]
+                    [--include-subagents] [--include-empty] [--include-degraded] [--include-archived]
+                    [--markdown]
+                    [--apply | --dry-run] [--force]
+                    [--lock-timeout <ms>] [--no-lock] [--json]
+```
+
+将源会话无损导出到便携文件夹（`<目录>/sessions/<bundleId>.session.json` + `<目录>/session-sync-bundle.json`）：
+
+- 默认 dry-run（不建目录、不写盘）；加 `--apply` 才写盘
+- 复用同一套增量更新、较新保护（`target-ahead`）与分叉判定（`forkBranchKey`）
+- 剥离源账号信息与本机存储路径；保留 `cwd`、`projectName`、`scope`/`scopeReason`、`placed` 与可移植项目元数据
+- `--markdown` 时同时在同目录生成可读 `<bundleId>.md`；`--include-archived` 显式导出归档会话
+- 禁止将 `--to` 指向宿主数据目录或用户主目录
+
+---
+
 ## verify
 
 ```
 ai-session-import verify --into <变体> <会话ID>
-                    [--expect <变体>:<会话ID>] [--mode create|append|fork] [--strict]
+                    [--expect <变体>:<会话ID> | --expect-dir <目录>:<bundleId>] [--mode create|append|fork] [--strict]
 ```
 
 读回目标会话并与源比对。
@@ -346,7 +373,7 @@ ai-session-import uninstall [--host <变体,...>] [--purge]
 
 | 命令 | 差异 |
 | --- | --- |
-| `import` | 上面的口径即 `import` 的口径；`status`（计划期）只要有会话读取错误就回 `1`，不会等执行 |
+| `import` / `export` | 上面的口径即 `import` / `export` 的口径；`status`（计划期）只要有会话读取错误就回 `1`，不会等执行 |
 | `switch-account` | 计划期就失败（不可切 / 目标账号不合法）→ `1`；`--apply` 后写入失败 → `2`；`--apply` 但没一条真的执行 → `3`（「什么都没变」不该伪装成成功） |
 | `install` / `uninstall` | 用 `ok` 判定：`ok === false`（含内部异常被转成结构化 JSON 的情形）→ `2`，否则 `0`。异常也走同一套 JSON，不会吐裸栈让调用方去解析 |
 | `detect` / `list` / `show` / `accounts` | 只读命令，恒 `0`（除非参数非法 → `1`） |

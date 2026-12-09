@@ -510,3 +510,31 @@ export function writeRootOf(variant, ctx, role = null) {
   const sameTier = all.filter((c) => (rank[c.tier] ?? 9) === best);
   return sameTier.find((c) => c.exists) ?? sameTier[0] ?? null;
 }
+
+/**
+ * 校验导出目录是否与用户主目录或任何宿主配置/数据/桶根冲突。
+ * 放在 roots.mjs 唯一出口，避免其它模块再各自遍历宿主根或直接消费 ctx.home（test/m55 棘轮）。
+ */
+export function hostRootOverlap(dir, ctx = makeCtx()) {
+  const abs = cmpPath(path.resolve(String(dir)));
+  const home = cmpPath(path.resolve(String(ctx.home)));
+  if (abs === home) return { overlap: true, variant: null, root: ctx.home, reason: '不能直接导出到用户主目录' };
+  const insideOrSame = (a, b) => a === b || a.startsWith(`${b}/`);
+  for (const variant of ALL_VARIANTS) {
+    const r = resolveRoot(variant, ctx);
+    const checkPaths = [
+      r.configRoot,
+      r.bucketRoot?.path,
+      ...r.candidates.map((c) => (c.kind === 'file' ? path.dirname(c.path) : c.path)),
+    ];
+    for (const p of checkPaths) {
+      if (!p) continue;
+      const np = cmpPath(path.resolve(p));
+      if (np === home) continue;
+      if (insideOrSame(abs, np)) {
+        return { overlap: true, variant, root: p, reason: `不能导出到宿主 ${variant} 的数据目录内（${p}）` };
+      }
+    }
+  }
+  return { overlap: false };
+}

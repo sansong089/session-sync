@@ -1274,7 +1274,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | --- | --- | --- |
 | 项目判定 | cwd 形态命中 `<home>/WorkBuddy[ AI]*/<四种代际叶子>` 为非项目；`is_playground=1` 只作新版辅助 | 【真机】 |
 | 会话归属键 | `sessions.project_id` 存在但不作为项目名来源；新版以 `sessions.space_id → spaces.id` 作为侧栏项目页的过滤键，项目会话的 `space_id` 必须命中目标账号自己已登记且 `status='active'`、`transport='local'`、`device_id` 匹配的活动空间，留 NULL 或指到别的账号空间时正文与索引都在、但目标账号项目下不显示。旧版宿主没有 `spaces` 表 / `space_id` 列时不适用，按目录与 cwd 判定即够 | 【真机】【源码】 |
-| 项目注册表 | 新版为按 `user_id` + `device_id` 分区的 `spaces` + `space_folders`（优先比对 `primary_folder_path`、其次 `space_folders.path`，两者均空时回退 `create_folder_path`）；旧版与兼容性辅助为 `workspaces` 表（以 `path` 为主键、与 session 无外键，按安装共享）。**项目键的目录形态 = 小写盘符**（宿主记自己的 cwd，与 claude/pi 的大写相反）：与宿主记法不一致 → 另一个 `projects/<slug>` 目录 → 侧栏两个同名项目 | 【真机】【源码】 |
+| 项目注册表 | 新版为按 `user_id` + `device_id` 分区的 `spaces` + `space_folders`（优先比对 `primary_folder_path`、其次 `space_folders.path`，两者均空时回退 `create_folder_path`）；旧版与兼容性辅助为 `workspaces` 表（以 `path` 为主键、与 session 无外键，按安装共享）。`projects/<slug>` 映射规则与 `codebuddy` 同源（`compressWorkspacePathName`：保留输入原始大小写并在超过 255 字节时按码点截到 180 字节拼 `djb2` 哈希；旧版 `<= 5.12.2` 多传入小写盘符，现行 `5.12.3` 解析 `canonical(realpath)` 与 `legacy-raw` 双候选且新建多为大写盘符，Windows NTFS 上新旧目录共存），写入时需按既有目录大小写优先复用 | 【真机】【源码】 |
 | 非项目会话 | `<home>/WorkBuddy[ AI]/<hyphen6>` 形态的独立子目录（每会话一个） | 【真机】 |
 | 项目显示名 | UI 的「Rename Workspace」只改显示名、不改目录（宿主原文 `Only the display name changes. The actual folder path will stay the same.`），结果写 `<root>/workspace-display-names.json`，键为规范化路径 | 【真机】 |
 

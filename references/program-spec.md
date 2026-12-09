@@ -342,15 +342,8 @@ WorkBuddy 的 `transport`/`unread`/`thought_level` 就不在 baseline 里 ——
   只有宿主自己的串能和它的唯一索引、触发器等值比较对上）→ ② 宿主自己的目录形态
   （见下条「项目键的目录形态」）→ ③ 盘符大写兜底；顺带把同一个目录的历史重复项目行合并掉
   （会话改挂到保留行，不丢会话）。
-- **项目键的目录形态**（`src/util.mjs` 的 `canonicalDirPath`）：各家宿主都按「自己记的 cwd」
-  现算项目键（slug / md5 / 原串），源 agent 记的写法与宿主不一致时，算出来是**另一个键**
-  → 写进另一个目录 → 侧栏两个同名项目。盘符大小写是**每家自己的约定**，不能全局一刀切
-  （本机真机实测）：大写 = claude（13/13）、pi（4/4）、minimax、dsh；
-  小写 = workbuddy（46/47）、codebuddy-ide（URI 形态 `d:/...`，368 条）；
-  其余字母大小写一律不动（宿主记什么就是什么），也不解析 junction/symlink
-  （宿主记的是逻辑路径）。由此：claude / pi / workbuddy 的 slug 派生、`codebuddy-ide` 的
-  md5 键，都要先过这一层。`codebuddy-ide` 的 md5 不可逆，只能借宿主登记过的
-  「md5 → 目录」对照表认领（`resolveCodebuddyWorkspaceKey`）。
+- **项目键的目录形态与统一复用**：各家宿主都按「自己记的 cwd」
+  现算项目键（slug / md5 / 原串），但跨端（IDE URI 小写 vs CLI `process.cwd()` 大写）与跨版本演化都会在同一宿主的磁盘或库里同时留下两种盘符大小写（WorkBuddy `5.12.3` 与 Qoder CLI 现网均已实测并存）。因此除各家原生形态外（`claude` / `pi` / `dsh` / `minimax` 默认大写，`codebuddy-ide` 小写 URI md5，`workbuddy` / `codebuddy` 保留原始大小写走 `compressWorkspaceSlug`，其余字母不动、也不解析 junction/symlink），所有写入统一遵守一条复用铁律：**目录型 writer 全部经过 `resolveSlugDir` 优先复用盘上已有物理目录（忽略大小写），数据库型查询（包括 `opencode-classic` / `kilo` 的 `ensureProject` 等）统一用 `cmpPath` 先认领库里已有项目行**；`codebuddy-ide` 的 md5 不可逆，继续由 `resolveCodebuddyWorkspaceKey` 借对照表认领。
 - 读侧用宿主原生边界或结构标记识别压缩摘要，兼容已知标签与固定续写提示。按各宿主既有规则
   清理环境注入，再剥压缩外壳。MiniMax 的 `msg_type=3`（SystemEvent）是其存储形态，
   前端仍可能按 `role` 和标签显示用户气泡。
@@ -671,5 +664,15 @@ zcode / minimax 本轮由只读转为可写，取证结论见 [`agent-storage.md
 
 宿主侧仍有一个无法消除的窗口：宿主在我们「读 → 判定 → 写」的微秒级间隙里写入。
 此时最坏结果是产生一个 fork（而不是覆盖或重复），由幂等规则在下次同步时收敛。
+
+---
+
+## 便携文件夹交换介质（[`folder-sync.md`](folder-sync.md)）
+
+文件夹导出与导入不把 `'folder'` 纳入 `ALL_VARIANTS` / `LOCATOR` / `agent-storage.md`（21 变体仍严格对应真实 coding agent 宿主），而是在引擎层实现为与宿主同构的 **Reader/Writer Adapter（`folderReader` + `folderWriter`）**，接入 `import.mjs` 的同一套 `planImport` / `executePlan` / `resolveDecision` / `verifyImported` 内核（详细契约见 [`folder-sync.md`](folder-sync.md)）：
+
+- **统一分叉与增量**：`mintByFamily('folder', key)` 在 `identity.mjs` 派生确定性 `bundleId`；`folderWriter` 接入 `makeTitleSyncer` 的 `json-file` 槽与目录级锁 `dir:<resolvedDir>`，与宿主共用同一套 `create` / `append` / `fork` / `skip` / 标题同步 / 回读校验流程。
+- **跳过宿主级门禁**：当目标 Adapter 为 `'folder'`（`skipHostGates: true`）时，不执行宿主专属的 `placement`（无 `requires-cwd` 拦截）、`writeGate`、`familyDuplicateOf` 与账号归属写入，支持向任意合法非宿主目录导出全部项目与非项目会话。
+- **剥离隐私与固化分类**：导出 `.session.json` 剥离源账号信息与本机绝对存储路径，同时保存 `cwd`、`projectName`、`scope`/`scopeReason`、`placed` 与可移植项目元数据；读回时 `variant` 固定为 `'folder'`、`origin` 保持原宿主，避免回导原宿主时误触发 `round-trip-self`。
 
 ---

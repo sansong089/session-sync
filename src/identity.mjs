@@ -39,7 +39,31 @@ function mintTimestampLike(key) {
   return String(n % 9000000000000n + 1000000000000n);
 }
 
+// 便携文件夹导出快照的确定性 ID（非宿主变体，永不进 UUID_FAMILY / origin）：
+//   主会话：<originVariant>--<originIdPrefix>--<hash8>
+//   分叉：  <originVariant>--<originIdPrefix>--fork-<branchKey8>
+function mintFolderBundleId(key) {
+  const raw = String(key ?? '');
+  const forkIdx = raw.indexOf('#fork:');
+  const originPart = forkIdx >= 0 ? raw.slice(0, forkIdx) : raw;
+  const branchKey = forkIdx >= 0 ? raw.slice(forkIdx + 6) : '';
+  const sep = originPart.indexOf(':');
+  const originVariant = sep >= 0 ? originPart.slice(0, sep) : 'unknown';
+  const originId = sep >= 0 ? originPart.slice(sep + 1) : originPart;
+  const safe = (s, max) => (
+    String(s ?? '')
+      .replace(/[^A-Za-z0-9._-]+/g, '-')
+      .replace(/\.{2,}/g, '-')
+      .replace(/^[-.]+|[-.]+$/g, '') || 'session'
+  ).slice(0, max);
+  const vPart = safe(originVariant, 20);
+  const idPart = safe(originId, forkIdx >= 0 ? 32 : 40);
+  if (forkIdx >= 0) return `${vPart}--${idPart}--fork-${branchKey.slice(0, 8)}`;
+  return `${vPart}--${idPart}--${sha256hex(originPart).slice(0, 8)}`;
+}
+
 function mintByFamily(variant, key, ts) {
+  if (variant === 'folder') return mintFolderBundleId(key);
   if (UUID_FAMILY.has(variant)) return uuid5(key, NS);
   const hex = sha256hex(key);
   switch (variant) {

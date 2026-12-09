@@ -25,9 +25,10 @@ node "{{CLI}}"
 - 「把 codex 的会话同步到 workbuddy」「导入 claude 的历史」「迁移一下对话记录」
 - 「把最近 7 天的会话搬过来」「把 opencode 里 xx 项目的会话导到 pi」
 - 「两边会话互相通一下」「把 A、B 的历史都合并到 C」
+- 「把会话导出到文件夹备份 / 拷到另一台电脑再导回来」「从这个文件夹导入会话」
 - 「我之前的会话在哪能接着用」
 
-不适用：**导出成 markdown / 分享链接**（本 skill 只做 agent 之间的原生会话同步）。
+不适用：**仅生成不可逆的在线分享链接**（支持通过 `export --to` 导出为可无损重导的便携文件夹，并可附带 `--markdown` 生成可读文本；详细规格见 [`references/folder-sync.md`](references/folder-sync.md)）。
 
 ---
 
@@ -153,6 +154,8 @@ ai-session-import switch-account --into codebuddy-ide --id <会话id> --account 
 | 「这条会话换到另一个账号」 | `switch-account --into <变体> --id <会话id> --account <目标uid>`（**必须点名 id**，默认 dry-run；可切的 uid 先看 `accounts`） |
 | 「有哪些账号可以切 / 这个宿主按不按账号分区」 | `accounts [--into a,b|auto]`（逐变体报 `partition` / `single-account` / `none` + 取证依据） |
 | 「宿主装在自定义目录 / 数据被搬走了 / 明明装了却查不到」 | `detect` 看逐家的根定位证据行（哪一档、拒了几条候选）；探测认不出（改过名的目录）就用 `--data-root <变体>=<目录>` 点名 |
+| 「把会话导出到文件夹备份/迁移」 | `export --to <目录> [--from ...] [--since/--project/--id] [--markdown] [--include-archived] [--apply]`（默认 dry-run，剥离源账号信息） |
+| 「查看文件夹里的导出会话 / 从文件夹导进来」 | `list --from-dir <目录>` / `status --from-dir <目录>` / `import --from-dir <目录> [--origin a,b] [--apply]`（`--from-dir` 与 `--from` 互斥） |
 
 时间参数写法：`30m` / `12h` / `7d` / `2w` / `2026-10-01` / `2026-10-01T12:00` / ISO 串。
 
@@ -320,4 +323,5 @@ WorkBuddy 的会话列表读的是 `workbuddy.db` 的 `sessions` 索引表，**�
 - `references/program-spec.md` — 本程序规格：根定位、标题同步、读写侧规矩、可写性矩阵、落点策略、并发写入与宿主注入约定
 - `references/environment.md` — 运行环境判别规格：六维坐标（含版代 `gen`）、五层信号、R1–R6 硬规则、三终态、判据登记表；`test/m76` 是它的棘轮
 - `references/identity.md` — 身份派生、provenance 结构、去重与分叉判定
+- `references/folder-sync.md` — 便携文件夹导出与导入设计规格（目录布局、Schema、增量更新与跨机收敛）
 - `references/host-onboarding.md` — 新增宿主的接入流程：本机取证 → 仓库接线 → 真机验收

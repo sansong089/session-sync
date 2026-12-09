@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { TOOL_RESULT_ONLY } from '../readers/base.mjs';
-import { newNodeId, readJsonFileSafe, readJsonStrict, unreadableTarget, writeJsonFilePretty, backupIfExists, findExistingByTargetId, relocateByTargetId,
+import { newNodeId, readJsonFileSafe, readJsonStrict, unreadableTarget, writeJsonFilePretty, backupIfExists, findExistingByTargetId, relocateByTargetId, resolveSlugDir,
   outputText,
 } from './base.mjs';
 import { ensureDir, cmpPath } from '../util.mjs';
@@ -141,14 +141,14 @@ export const freebuffWriter = {
     const found = findExistingByTargetId(root, targetId);
     if (found) return found;
     const project = path.basename(String(session.cwd || '').replace(/[\\/]+$/, ''));
-    return project ? path.join(root, project, 'chats', String(targetId)) : null;
+    return project ? path.join(resolveSlugDir(root, project, { create: false }), 'chats', String(targetId)) : null;
   },
 
   relocate(ctx, { targetId, directory }) {
     const root = projectsRoot(ctx);
     const project = path.basename(String(directory ?? '').replace(/[\\/]+$/, ''));
     if (!project) return { ok: false, warnings: ['cwd-required: 空落点无法搬迁 freebuff 会话'] };
-    const r = relocateByTargetId(root, targetId, path.join(root, project, 'chats'), { ctx, variant: 'freebuff' });
+    const r = relocateByTargetId(root, targetId, path.join(resolveSlugDir(root, project), 'chats'), { ctx, variant: 'freebuff' });
     const warnings = r.warning ? [r.warning] : [];
     if (r.path) {
       const rsFile = path.join(r.path, 'run-state.json');
@@ -184,15 +184,17 @@ export const freebuffWriter = {
     // 空 cwd 不能退成 projects/default —— 宿主里没有 projectRoot 时直接 throw，那个目录它永远不会打开。
     const project = path.basename(String(session.cwd || '').replace(/[\\/]+$/, ''));
     if (!project) return { ok: false, error: 'cwd-required: freebuff 的宿主没有非项目落点，需要 --cwd <目录>' };
+    const projDir = resolveSlugDir(root, project);
+    const chatsDir = path.join(projDir, 'chats');
     const chatDir = String(targetId);
     // 宿主按 basename(projectRoot) 认项目：不同父目录同 basename 会并进同一个分组（跨机器导入会串），明确提示
     const normRoot = (p) => String(p ?? '').replace(/[\\/]+$/, '');
     let siblings = [];
     try {
       siblings = fs
-        .readdirSync(path.join(root, project, 'chats'), { withFileTypes: true })
+        .readdirSync(chatsDir, { withFileTypes: true })
         .filter((e) => e.isDirectory() && e.name !== chatDir)
-        .map((e) => readJsonFileSafe(path.join(root, project, 'chats', e.name, 'run-state.json'), null)?.sessionState?.fileContext?.projectRoot)
+        .map((e) => readJsonFileSafe(path.join(chatsDir, e.name, 'run-state.json'), null)?.sessionState?.fileContext?.projectRoot)
         .filter((p) => p && normRoot(p) !== normRoot(session.cwd));
     } catch {
       siblings = [];
@@ -201,9 +203,9 @@ export const freebuffWriter = {
       warnings.push(`project-name-collision: projects/${project} 已被 ${siblings[0]} 使用；宿主按目录名认项目，本条 (${session.cwd}) 会并进同一分组`);
     }
     // 换 project（= 换落点）时先把既有 chats 目录整体搬走，避免同一会话在两处各有一份
-    const reloc = relocateByTargetId(root, targetId, path.join(root, project, 'chats'), { ctx, variant: 'freebuff' });
+    const reloc = relocateByTargetId(root, targetId, chatsDir, { ctx, variant: 'freebuff' });
     if (reloc.moved) warnings.push(reloc.warning);
-    const dir = reloc.path ?? path.join(root, project, 'chats', chatDir);
+    const dir = reloc.path ?? path.join(chatsDir, chatDir);
 
     const messagesFile = path.join(dir, 'chat-messages.json');
     const metaFile = path.join(dir, 'chat-meta.json');

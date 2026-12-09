@@ -1,10 +1,11 @@
 // cli.mjs — 命令行入口：selftest/list/status/import/verify/install/uninstall
 //
 // 退出码：0 成功 / 1 用法或环境错误 / 2 数据写入错误 / 3 无变化跳过
+import fs from 'node:fs';
 import path from 'node:path';
 import { ALL_VARIANTS, VARIANTS, makeCtx, detectHost, entryChain } from './hosts.mjs';
 import { runSelftest } from './selftest.mjs';
-import { parseTimeSpec, parseUntilSpec, baseNameOf } from './util.mjs';
+import { parseTimeSpec, parseUntilSpec, baseNameOf, isDir } from './util.mjs';
 import { listSessions, readSession, getReader } from './readers/index.mjs';
 import { planImport, executePlan, summarizeResults } from './import.mjs';
 import { WRITABLE_VARIANTS, hasWriter, getWriter } from './writers/index.mjs';
@@ -15,6 +16,7 @@ import { installSkill, uninstallSkill } from './installer.mjs';
 import { parseDataRoots, rootSummary, resolveRoot, detectInstalled, probeStats } from './roots.mjs';
 import { upgradeMinimaxCompaction } from './writers/minimax.mjs';
 import { acquireLock } from './lock.mjs';
+import { createFolderSource, createFolderTarget, validateExportDir } from './bundle.mjs';
 
 export const EXIT = { OK: 0, USAGE: 1, WRITE: 2, NOOP: 3 };
 
@@ -67,9 +69,53 @@ function parseList(value) {
 function validateVariants(list, flag) {
   const bad = list.filter((v) => !VARIANTS[v]);
   if (bad.length > 0) {
-    return { ok: false, error: `未知 agent 变体: ${bad.join(', ')}（${flag}）`, known: ALL_VARIANTS };
+    const looksLikePath = bad.some((v) => /[\\/]/.test(v) || fs.existsSync(v));
+    const hint = flag === '--from' && looksLikePath ? '；若要从文件夹导入，请使用 --from-dir <目录>' : '';
+    return { ok: false, error: `未知 agent 变体: ${bad.join(', ')}（${flag}${hint}）`, known: ALL_VARIANTS };
   }
   return { ok: true };
+}
+
+const BOOLEAN_FLAGS = new Set([
+  'json', 'apply', 'dry-run', 'force', 'no-lock',
+  'include-subagents', 'include-empty', 'include-degraded', 'include-archived',
+  'markdown', 'allow-family-duplicate', 'only-imported', 'strict',
+  'no-shared', 'no-bridge', 'purge', 'trace-entry',
+]);
+
+function positionalArgs(args) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith('--')) {
+      if (!a.includes('=') && !BOOLEAN_FLAGS.has(a.slice(2))) i++;
+      continue;
+    }
+    out.push(a);
+  }
+  return out;
+}
+
+function parseFolderSourceArgs(args) {
+  const fromDir = getFlag(args, 'from-dir');
+  const fromRaw = getFlag(args, 'from');
+  const originRaw = getFlag(args, 'origin');
+  if (fromDir !== undefined && fromRaw !== undefined) {
+    return { ok: false, error: '--from 与 --from-dir 不能同时使用；在文件夹内按原始变体筛选请用 --origin' };
+  }
+  if (originRaw !== undefined && fromDir === undefined) {
+    return { ok: false, error: '--origin 仅能与 --from-dir 搭配使用' };
+  }
+  if (fromDir === undefined) return { ok: true, isDirSource: false };
+  const dir = String(fromDir).trim();
+  if (!dir) return { ok: false, error: '--from-dir 需要指定目录路径' };
+  if (!isDir(dir)) return { ok: false, error: `dir-not-found: 目录不存在或不是文件夹: ${dir}` };
+  const originFilter = parseList(originRaw);
+  if (originFilter.length > 0) {
+    const check = validateVariants(originFilter, '--origin');
+    if (!check.ok) return check;
+  }
+  return { ok: true, isDirSource: true, fromDir: dir, originFilter, sourceAdapter: createFolderSource(dir) };
 }
 
 // 每条命令的 ctx 都从这里出：--data-root <变体>=<目录> 是最高优先级的落点钉住，
@@ -99,14 +145,15 @@ const FLAGS = {
   selftest: [],
   detect: ['data-root', 'trace-entry'],
   accounts: ['into', 'data-root', 'trace-entry'],
-  list: ['from', 'since', 'until', 'project', 'limit', 'id', 'include-empty', 'data-root'],
-  show: ['from', 'data-root'],
-  status: ['from', 'into', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'include-degraded', 'data-root', 'trace-entry'],
-  import: ['from', 'into', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'include-degraded', 'cwd', 'account', 'placement', 'apply', 'dry-run', 'force', 'no-lock', 'lock-timeout', 'data-root', 'trace-entry', 'allow-family-duplicate'],
+  list: ['from', 'from-dir', 'origin', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'data-root'],
+  show: ['from', 'from-dir', 'data-root'],
+  status: ['from', 'from-dir', 'origin', 'into', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'include-degraded', 'data-root', 'trace-entry'],
+  import: ['from', 'from-dir', 'origin', 'into', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'include-degraded', 'cwd', 'account', 'placement', 'apply', 'dry-run', 'force', 'no-lock', 'lock-timeout', 'data-root', 'trace-entry', 'allow-family-duplicate'],
+  export: ['to', 'from', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'include-degraded', 'include-archived', 'markdown', 'apply', 'dry-run', 'force', 'no-lock', 'lock-timeout', 'data-root'],
   // 切账号是「同一个 app 内部换挂载」：不给 --keep-source（复制会造出第二份会话）、
   // 不给 --force（覆盖会毁掉目标账号那份历史）、不给 --cwd（换项目不是换账号，且会改写正文）。
   'switch-account': ['into', 'id', 'account', 'ide', 'only-imported', 'apply', 'dry-run', 'no-lock', 'lock-timeout', 'data-root', 'trace-entry'],
-  verify: ['into', 'expect', 'mode', 'strict', 'data-root', 'trace-entry'],
+  verify: ['into', 'expect', 'expect-dir', 'mode', 'strict', 'data-root', 'trace-entry'],
   repair: ['into', 'id', 'apply', 'dry-run', 'data-root'],
   // install / uninstall 也会调 ctxFromArgs（那里读 --data-root），白名单漏了它就会
   // 「实现认这个参数、校验说它是未知参数」；uninstall 同样要 cwd —— Freebuff 的
@@ -205,11 +252,18 @@ function projectDisplayOf(s) {
 }
 
 function cmdList(args, asJson) {
-  const from = resolveFromList(args).list;
-  const check = validateVariants(from, '--from');
-  if (!check.ok) {
-    out({ ok: false, ...check }, asJson);
+  const folder = parseFolderSourceArgs(args);
+  if (!folder.ok) {
+    out({ ok: false, ...folder }, asJson);
     return EXIT.USAGE;
+  }
+  const from = folder.isDirSource ? [folder.sourceAdapter.variant] : resolveFromList(args).list;
+  if (!folder.isDirSource) {
+    const check = validateVariants(from, '--from');
+    if (!check.ok) {
+      out({ ok: false, ...check }, asJson);
+      return EXIT.USAGE;
+    }
   }
   let opts;
   try {
@@ -219,6 +273,7 @@ function cmdList(args, asJson) {
       project: getFlag(args, 'project'),
       limit: Number(getFlag(args, 'limit')) || 0,
       ids: parseList(getFlag(args, 'id')),
+      includeSubagents: args.includes('--include-subagents'),
       includeEmpty: args.includes('--include-empty'),
     };
   } catch (err) {
@@ -230,19 +285,31 @@ function cmdList(args, asJson) {
   const results = [];
   const errors = [];
   const sessions = [];
+  const originSet = folder.isDirSource && folder.originFilter?.length ? new Set(folder.originFilter) : null;
   for (const v of from) {
-    const r = listSessions(v, ctx, opts);
+    const r = folder.isDirSource ? folder.sourceAdapter.list(ctx, opts) : listSessions(v, ctx, opts);
     if (!r.ok) errors.push({ variant: v, error: r.error });
-    results.push({ variant: v, available: r.available ?? false, count: r.sessions.length, conflicts: r.conflicts ?? [] });
-    for (const s of r.sessions) {
+    for (const e of r.errors ?? []) errors.push({ variant: v, error: e.error, file: e.file });
+    const filtered = originSet
+      ? r.sessions.filter((s) => originSet.has(s.provenance?.origin?.variant ?? s.sourceVariant ?? v))
+      : r.sessions;
+    results.push({ variant: v, available: r.available ?? false, count: filtered.length, conflicts: r.conflicts ?? [] });
+    for (const s of filtered) {
       s.variant = v;
       sessions.push(s);
     }
   }
-  // --id：先核对再导。id 的名单按会话原生 id 算，缺失的明确报出来（不静默跑空）
+  // --id：先核对再导。id 的名单按会话原生 id 算（--from-dir 同时兼容 bundleId 与 sourceId/originId），缺失的明确报出来（不静默跑空）
   const wantIds = opts.ids ?? [];
-  const matchedById = wantIds.length > 0 ? sessions.filter((s) => wantIds.includes(String(s.id))) : sessions;
-  const missingIds = wantIds.filter((id) => !matchedById.some((s) => String(s.id) === id));
+  const matchesId = (s, want) => {
+    if (String(s.id) === want) return true;
+    if (folder.isDirSource) {
+      return String(s.sourceId ?? '') === want || String(s.provenance?.origin?.sessionId ?? '') === want;
+    }
+    return false;
+  };
+  const matchedById = wantIds.length > 0 ? sessions.filter((s) => wantIds.some((id) => matchesId(s, id))) : sessions;
+  const missingIds = wantIds.filter((id) => !matchedById.some((s) => matchesId(s, id)));
   // 0 轮的会话默认不列（与 import 的默认口径一致；采样得到的 0 不可信，不据此丢弃）
   const shown = opts.includeEmpty ? matchedById : matchedById.filter((s) => !(s.turns === 0 && !s.turnsApprox));
   // 表格里的 per-variant 计数跟过滤走：名称是「列出了几条」，不能和下面的行数自相矛盾
@@ -254,12 +321,14 @@ function cmdList(args, asJson) {
     out({
       ok: errors.length === 0,
       command: 'list',
+      ...(folder.isDirSource ? { fromDir: folder.sourceAdapter.dir } : {}),
       variants: results,
       errors,
       conflicts: results.flatMap((r) => (r.conflicts ?? []).map((c) => ({ ...c, variant: r.variant }))),
       missingIds,
       sessions: limited.map((s) => ({
         variant: s.variant,
+        ...(s.sourceVariant ? { sourceVariant: s.sourceVariant, sourceId: s.sourceId ?? null } : {}),
         id: s.id,
         title: s.title,
         cwd: s.cwd,
@@ -288,7 +357,8 @@ function cmdList(args, asJson) {
   }
 
   for (const r of results) {
-    process.stdout.write(`${r.variant}: ${r.available ? `${r.count} sessions` : 'not available'}\n`);
+    const label = folder.isDirSource ? `folder (${folder.sourceAdapter.dir})` : r.variant;
+    process.stdout.write(`${label}: ${r.available ? `${r.count} sessions` : 'not available'}\n`);
   }
   for (const e of errors) process.stdout.write(`  ! ${e.variant}: ${e.error}\n`);
   for (const r of results) {
@@ -320,25 +390,36 @@ function cmdList(args, asJson) {
 }
 
 function cmdShow(args, asJson) {
-  const from = getFlag(args, 'from');
-  const id = args.find((a) => !a.startsWith('--') && a !== from);
-  const check = validateVariants(from ? [from] : [], '--from');
-  if (!check.ok) {
-    out({ ok: false, ...check }, asJson);
+  const folder = parseFolderSourceArgs(args);
+  if (!folder.ok) {
+    out({ ok: false, ...folder }, asJson);
     return EXIT.USAGE;
   }
-  if (!from || !id) {
-    out({ ok: false, error: 'usage: show --from <variant> <sessionId> [--json]' }, asJson);
+  const from = getFlag(args, 'from');
+  const id = positionalArgs(args)[0];
+  if (!folder.isDirSource) {
+    const check = validateVariants(from ? [from] : [], '--from');
+    if (!check.ok) {
+      out({ ok: false, ...check }, asJson);
+      return EXIT.USAGE;
+    }
+    if (!from || !id) {
+      out({ ok: false, error: 'usage: show (--from <variant> | --from-dir <dir>) <sessionId> [--json]' }, asJson);
+      return EXIT.USAGE;
+    }
+  } else if (!id) {
+    out({ ok: false, error: 'usage: show --from-dir <dir> <bundleId|sessionId> [--json]' }, asJson);
     return EXIT.USAGE;
   }
   const ctx = ctxFromArgs(args);
-  const r = readSession(from, ctx, id);
+  const srcVariant = folder.isDirSource ? folder.sourceAdapter.variant : from;
+  const r = folder.isDirSource ? folder.sourceAdapter.read(ctx, id) : readSession(from, ctx, id);
   if (!r.ok) {
-    out({ ok: false, error: r.error, variant: from, id }, asJson);
+    out({ ok: false, error: r.error, variant: srcVariant, id }, asJson);
     return EXIT.USAGE;
   }
   if (!r.session) {
-    out({ ok: false, error: 'session-not-found', variant: from, id }, asJson);
+    out({ ok: false, error: 'session-not-found', variant: srcVariant, id }, asJson);
     return EXIT.USAGE;
   }
   const s = r.session;
@@ -393,7 +474,12 @@ function cmdShow(args, asJson) {
 }
 
 function cmdStatus(args, asJson) {
-  const from = resolveFromList(args).list;
+  const folder = parseFolderSourceArgs(args);
+  if (!folder.ok) {
+    out({ ok: false, ...folder }, asJson);
+    return EXIT.USAGE;
+  }
+  const from = folder.isDirSource ? [] : resolveFromList(args).list;
   const intoRaw = parseList(getFlag(args, 'into'));
   for (const [flag, list] of [['from', from], ['into', intoRaw]]) {
     const check = validateVariants(list, `--${flag}`);
@@ -405,9 +491,9 @@ function cmdStatus(args, asJson) {
   const ctx = ctxFromArgs(args);
   const host = detectHost(ctx, { entry: true });
   const into = intoRaw.length > 0 ? intoRaw : hostTargets(host);
-  if (from.length === 0 || into.length === 0) {
+  if ((!folder.isDirSource && from.length === 0) || into.length === 0) {
     const why = hostHint(host);
-    out({ ok: false, error: `usage: status [--from <variant,...|auto>] [--into <variant,...>] [--since 7d] [--project substr] [--limit N]   （--from 省略 = 全部变体）${why ? `\n${why}` : ''}`, host }, asJson);
+    out({ ok: false, error: `usage: status [--from <variant,...|auto> | --from-dir <dir>] [--into <variant,...>] [--since 7d] [--project substr] [--limit N]   （--from 省略 = 全部变体）${why ? `\n${why}` : ''}`, host }, asJson);
     return EXIT.USAGE;
   }
   let opts;
@@ -415,6 +501,7 @@ function cmdStatus(args, asJson) {
     opts = {
       from,
       into,
+      ...(folder.isDirSource ? { sourceAdapter: folder.sourceAdapter, originFilter: folder.originFilter } : {}),
       since: parseTimeSpec(getFlag(args, 'since')),
       until: parseUntilSpec(getFlag(args, 'until')),
       project: getFlag(args, 'project'),
@@ -483,7 +570,12 @@ function importOk(results) {
 }
 
 function cmdImport(args, asJson) {
-  const from = resolveFromList(args).list;
+  const folder = parseFolderSourceArgs(args);
+  if (!folder.ok) {
+    out({ ok: false, ...folder }, asJson);
+    return EXIT.USAGE;
+  }
+  const from = folder.isDirSource ? [] : resolveFromList(args).list;
   const intoRaw = parseList(getFlag(args, 'into'));
   for (const [flag, list] of [['from', from], ['into', intoRaw]]) {
     const check = validateVariants(list, `--${flag}`);
@@ -495,9 +587,9 @@ function cmdImport(args, asJson) {
   const ctx = ctxFromArgs(args);
   const host = detectHost(ctx, { entry: true });
   const into = intoRaw.length > 0 ? intoRaw : hostTargets(host);
-  if (from.length === 0 || into.length === 0) {
+  if ((!folder.isDirSource && from.length === 0) || into.length === 0) {
     const why = hostHint(host);
-    out({ ok: false, error: `usage: import [--from <variant,...|auto>] [--into <variant,...>] [--since 7d] [--apply] [--dry-run]   （--from 省略 = 全部变体）${why ? `\n${why}` : ''}`, host }, asJson);
+    out({ ok: false, error: `usage: import [--from <variant,...|auto> | --from-dir <dir>] [--into <variant,...>] [--since 7d] [--apply] [--dry-run]   （--from 省略 = 全部变体）${why ? `\n${why}` : ''}`, host }, asJson);
     return EXIT.USAGE;
   }
 
@@ -512,6 +604,7 @@ function cmdImport(args, asJson) {
     opts = {
       from,
       into,
+      ...(folder.isDirSource ? { sourceAdapter: folder.sourceAdapter, originFilter: folder.originFilter } : {}),
       since: parseTimeSpec(getFlag(args, 'since')),
       until: parseUntilSpec(getFlag(args, 'until')),
       project: getFlag(args, 'project'),
@@ -615,16 +708,122 @@ function cmdImport(args, asJson) {
   return importExitCode(results, apply);
 }
 
+function cmdExport(args, asJson) {
+  const from = resolveFromList(args).list;
+  const check = validateVariants(from, '--from');
+  if (!check.ok) {
+    out({ ok: false, ...check }, asJson);
+    return EXIT.USAGE;
+  }
+  const toRaw = getFlag(args, 'to');
+  if (!toRaw || !String(toRaw).trim()) {
+    out({ ok: false, error: 'usage: export --to <目录> [--from <变体,...|auto>] [--since 7d] [--markdown] [--apply] [--dry-run]' }, asJson);
+    return EXIT.USAGE;
+  }
+  const ctx = ctxFromArgs(args);
+  const dirCheck = validateExportDir(toRaw, ctx);
+  if (!dirCheck.ok) {
+    out({ ok: false, error: dirCheck.reason ?? dirCheck.error, ...dirCheck }, asJson);
+    return EXIT.USAGE;
+  }
+  let opts;
+  try {
+    opts = {
+      from,
+      since: parseTimeSpec(getFlag(args, 'since')),
+      until: parseUntilSpec(getFlag(args, 'until')),
+      project: getFlag(args, 'project'),
+      limit: Number(getFlag(args, 'limit')) || 0,
+      ids: parseList(getFlag(args, 'id')),
+      includeSubagents: args.includes('--include-subagents'),
+      includeEmpty: args.includes('--include-empty'),
+      includeDegraded: args.includes('--include-degraded'),
+      includeArchived: args.includes('--include-archived'),
+    };
+  } catch (err) {
+    out({ ok: false, error: String(err.message) }, asJson);
+    return EXIT.USAGE;
+  }
+
+  const apply = args.includes('--apply') && !args.includes('--dry-run');
+  const force = args.includes('--force');
+  const markdown = args.includes('--markdown');
+  const lock = !args.includes('--no-lock');
+  const lockTimeoutMs = Number(getFlag(args, 'lock-timeout')) || 30000;
+
+  const targetAdapter = createFolderTarget(dirCheck.dir, { markdown });
+  const plan = planImport(ctx, { ...opts, targetAdapter });
+  const results = executePlan(ctx, plan, { apply, force, lock, lockTimeoutMs });
+  const summary = summarizeResults(results);
+
+  if (asJson) {
+    out({
+      ok: importOk(results),
+      command: 'export',
+      apply,
+      to: targetAdapter.dir,
+      markdown,
+      targets: plan.targets,
+      summary,
+      errors: plan.errors,
+      conflicts: plan.conflicts ?? [],
+      sourceDuplicates: plan.sourceDuplicates ?? [],
+      archivedSkipped: plan.archivedSkipped ?? 0,
+      timeUnknownSkipped: plan.timeUnknownSkipped ?? 0,
+      degradedSkipped: plan.degradedSkipped ?? 0,
+      missingIds: plan.missingIds ?? [],
+      results,
+    }, true);
+    return importExitCode(results, apply);
+  }
+
+  process.stdout.write(`to: ${targetAdapter.dir}${markdown ? '  [+markdown]' : ''}\n`);
+  process.stdout.write(`${apply ? 'export' : 'dry-run'}: ${formatSummary(summary)}\n`);
+  for (const e of plan.errors) process.stdout.write(`  ! ${e.variant} [${e.phase}] ${e.error}\n`);
+  for (const d of plan.sourceDuplicates ?? []) {
+    process.stdout.write(`  - 同源副本折叠：${d.dropped.variant}:${String(d.dropped.id).slice(0, 20)} ⊂ ${d.kept.variant}:${String(d.kept.id).slice(0, 20)}（内容被保留者覆盖）\n`);
+  }
+  if (plan.archivedSkipped > 0) process.stdout.write(`  - 已跳过归档会话：${plan.archivedSkipped} 条（加 --include-archived 可导出）\n`);
+  if (plan.timeUnknownSkipped > 0) process.stdout.write(`  - 无时间戳、被时间范围排除：${plan.timeUnknownSkipped} 条\n`);
+  if ((plan.missingIds ?? []).length > 0) process.stdout.write(`  - 指定但未找到：${plan.missingIds.join(', ')}\n`);
+
+  for (const r of results) {
+    if (!r.executed && r.action === 'skip') {
+      if (r.titleSynced) process.stdout.write(`  title ${r.sourceVariant}:${r.sourceId} → folder:${r.targetId} [${r.title}]\n`);
+      continue;
+    }
+    if (r.executed && r.ok) {
+      const v = r.verify ? (r.verify.ok ? 'verified' : `VERIFY-FAIL(${r.verify.reason})`) : 'unverified';
+      process.stdout.write(`  ok   ${r.sourceVariant}:${r.sourceId} → ${r.path} [${r.action}] ${r.lines ?? 0} 轮 ${v}\n`);
+      for (const w of r.warnings ?? []) process.stdout.write(`       ! ${w}\n`);
+    } else if (r.executed) {
+      process.stdout.write(`  FAIL ${r.sourceVariant}:${r.sourceId} → ${r.targetId} [${r.action}] ${r.error}\n`);
+    } else if (r.action === 'error') {
+      process.stdout.write(`  ERR  ${r.sourceVariant}:${r.sourceId} → ${r.targetId} ${r.reason}\n`);
+    } else if (!apply) {
+      process.stdout.write(`  ${r.action.padEnd(6)} ${r.sourceVariant}:${r.sourceId} → ${r.targetId}\n`);
+    }
+  }
+  if (!apply) process.stdout.write('(dry-run；加 --apply 实际导出)\n');
+  return importExitCode(results, apply);
+}
+
 function cmdVerify(args, asJson) {
   const into = getFlag(args, 'into');
-  const id = args.find((a) => !a.startsWith('--') && a !== into);
+  const id = positionalArgs(args)[0];
   const check = validateVariants(into ? [into] : [], '--into');
   if (!check.ok) {
     out({ ok: false, ...check }, asJson);
     return EXIT.USAGE;
   }
   if (!into || !id) {
-    out({ ok: false, error: 'usage: verify --into <variant> <sessionId> [--expect <variant>:<sessionId>]' }, asJson);
+    out({ ok: false, error: 'usage: verify --into <variant> <sessionId> [--expect <variant>:<sessionId> | --expect-dir <dir>:<bundleId>]' }, asJson);
+    return EXIT.USAGE;
+  }
+  const expectSpec = getFlag(args, 'expect');
+  const expectDirSpec = getFlag(args, 'expect-dir');
+  if (expectSpec !== undefined && expectDirSpec !== undefined) {
+    out({ ok: false, error: '--expect 与 --expect-dir 不能同时使用' }, asJson);
     return EXIT.USAGE;
   }
   const ctx = ctxFromArgs(args);
@@ -633,7 +832,6 @@ function cmdVerify(args, asJson) {
     out({ ok: false, error: r.error ?? 'session-not-found', variant: into, id }, asJson);
     return EXIT.USAGE;
   }
-  const expectSpec = getFlag(args, 'expect');
   let expectSource = null;
   if (expectSpec) {
     const i = String(expectSpec).indexOf(':');
@@ -646,6 +844,21 @@ function cmdVerify(args, asJson) {
     const sr = readSession(sv, ctx, sid);
     if (!sr.ok || !sr.session) {
       out({ ok: false, error: 'expect-source-not-found', variant: sv, id: sid }, asJson);
+      return EXIT.USAGE;
+    }
+    expectSource = sr.session;
+  } else if (expectDirSpec) {
+    const raw = String(expectDirSpec);
+    const i = raw.lastIndexOf(':');
+    if (i <= 0 || /^[A-Za-z]:$/.test(raw.slice(0, i + 1))) {
+      out({ ok: false, error: '--expect-dir 需为 <dir>:<bundleId>' }, asJson);
+      return EXIT.USAGE;
+    }
+    const dir = raw.slice(0, i);
+    const bid = raw.slice(i + 1);
+    const sr = createFolderSource(dir).read(ctx, bid);
+    if (!sr.ok || !sr.session) {
+      out({ ok: false, error: sr.error ?? 'expect-source-not-found', dir, id: bid }, asJson);
       return EXIT.USAGE;
     }
     expectSource = sr.session;
@@ -932,16 +1145,19 @@ const HELP = `ai-session-import — 通用 AI coding agent 会话导入
   ai-session-import selftest [--json]                      环境与核心逻辑自检
   ai-session-import detect [--json]                        探测本机已安装 agent / 当前宿主
   ai-session-import accounts [--into a,b|auto] [--json]     列出各宿主的账号模型与本机实测到的账号（只读）
-  ai-session-import list [--from a,b|auto] [--since 7d] [--until 2026-10-01]
+  ai-session-import list [--from a,b|auto | --from-dir <目录> [--origin a,b]] [--since 7d] [--until 2026-10-01]
          [--project substr] [--limit N] [--json]      列出源会话（--from 省略 = 全部变体）
-  ai-session-import show --from <variant> <id> [--json]    查看单个会话（IR）
-  ai-session-import status [--from a,b|auto] [--into c,d] [--since/--until/--project/--limit/--id]
+  ai-session-import show (--from <variant> | --from-dir <目录>) <id> [--json]    查看单个会话（IR）
+  ai-session-import status [--from a,b|auto | --from-dir <目录> [--origin a,b]] [--into c,d] [--since/--until/--project/--limit/--id]
          [--json]                                     只读预告（--from 省略 = 全部变体）
-  ai-session-import import [--from a,b|auto] [--into c,d] [--since/--until/--project/--limit/--id]
+  ai-session-import import [--from a,b|auto | --from-dir <目录> [--origin a,b]] [--into c,d] [--since/--until/--project/--limit/--id]
          [--cwd <目录>] [--account <id>] [--placement auto|project|bucket|cwd]
          [--apply] [--dry-run] [--force] [--allow-family-duplicate]
          [--lock-timeout <ms>] [--no-lock] [--json]    导入（--from 省略 = 全部变体；默认 dry-run）
-  ai-session-import verify --into X <id> [--expect a:id] [--mode create|fork] [--strict]
+  ai-session-import export --to <目录> [--from a,b|auto] [--since/--until/--project/--limit/--id]
+         [--include-archived] [--markdown] [--apply] [--dry-run] [--force]
+         [--lock-timeout <ms>] [--no-lock] [--json]    导出会话到便携文件夹（默认 dry-run）
+  ai-session-import verify --into X <id> [--expect a:id | --expect-dir <目录>:<id>] [--mode create|fork] [--strict]
   ai-session-import switch-account --into <variant> --id <会话id,...> --account <目标uid>
          [--ide <CodeBuddyIDE|VSCode>] [--only-imported]
          [--apply] [--dry-run] [--no-lock] [--lock-timeout <ms>] [--json]
@@ -999,6 +1215,8 @@ export function main(argv = process.argv.slice(2)) {
       return cmdStatus(args.slice(1), asJson);
     case 'import':
       return cmdImport(args.slice(1), asJson);
+    case 'export':
+      return cmdExport(args.slice(1), asJson);
     case 'verify':
       return cmdVerify(args.slice(1), asJson);
     case 'repair':
@@ -1018,7 +1236,7 @@ export function main(argv = process.argv.slice(2)) {
       process.stdout.write('0.1.0\n');
       return EXIT.OK;
     default:
-      out({ ok: false, error: `未知命令: ${cmd}`, known: ['selftest', 'detect', 'accounts', 'list', 'show', 'status', 'import', 'switch-account', 'verify', 'install', 'uninstall', 'help'] }, asJson);
+      out({ ok: false, error: `未知命令: ${cmd}`, known: ['selftest', 'detect', 'accounts', 'list', 'show', 'status', 'import', 'export', 'switch-account', 'verify', 'install', 'uninstall', 'help'] }, asJson);
       return EXIT.USAGE;
   }
 }

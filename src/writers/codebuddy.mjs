@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { codebuddyProjectsRoot } from '../hosts.mjs';
+import { canonicalDirPath } from '../util.mjs';
 import { writeRootOf } from '../roots.mjs';
 import { outputText } from '../text.mjs';
 import { writeSidecarProvenance } from '../provenance.mjs';
@@ -19,6 +20,7 @@ import {
   appendJsonlRebuild,
   backupIfExists,
   resolveSlugDir,
+  compressWorkspaceSlug,
   findExistingByTargetId,
   lastNodeId,
   preflightOverwrite,
@@ -27,32 +29,15 @@ import {
   unreadableTarget,
 } from './base.mjs';
 
-// 宿主 PathUtils.compressPath（dist-server 源码原文）：[/\\:] → '-'，去首尾 '-'，折叠 '-+'；
-// 超过 255 字节 → 截到 180 字节（按码点）+ '-' + djb2aBase36(完整规范化名)
-const SLUG_MAX = 255;
-const SLUG_TRUNC = 180;
-
-function djb2aBase36(input) {
-  const buf = Buffer.from(input, 'utf8');
-  let hash = 5381;
-  for (const b of buf) hash = ((33 * hash) ^ b) >>> 0;
-  return hash.toString(36);
-}
-
-function truncateUtf8(input, limit) {
-  let used = 0;
-  let out = '';
-  for (const ch of input) {
-    const n = Buffer.byteLength(ch, 'utf8');
-    if (used + n > limit) break;
-    used += n;
-    out += ch;
-  }
-  return out;
-}
-
+// 宿主 PathUtils.compressPath（dist-server 源码原文）：canonicalPath + base.mjs 的 compressWorkspaceSlug
 function canonicalPath(cwd) {
-  const abs = path.resolve(String(cwd || process.cwd()));
+  const raw = String(cwd ?? '').trim();
+  if (!raw) return '';
+  // Windows 风格路径在 POSIX 下不能直接 path.resolve（会拼上当前工作目录）
+  if (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(raw)) {
+    return canonicalDirPath(raw, { driveCase: 'asis' });
+  }
+  const abs = path.resolve(raw);
   try {
     return fs.realpathSync.native ? fs.realpathSync.native(abs) : fs.realpathSync(abs);
   } catch {
@@ -61,15 +46,8 @@ function canonicalPath(cwd) {
 }
 
 export function slugForCodebuddy(cwd) {
-  const raw = String(cwd ?? '').trim();
-  if (!raw) return null;
-  const base = canonicalPath(raw)
-    .replace(/[/\\:]/g, '-')
-    .replace(/^-+/, '')
-    .replace(/-+$/, '')
-    .replace(/-+/g, '-');
-  if (Buffer.byteLength(base, 'utf8') <= SLUG_MAX) return base;
-  return `${truncateUtf8(base, SLUG_TRUNC)}-${djb2aBase36(base)}`;
+  const c = canonicalPath(cwd);
+  return c ? compressWorkspaceSlug(c) : null;
 }
 
 function projectsRoot(ctx) {

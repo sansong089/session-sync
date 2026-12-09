@@ -12,7 +12,7 @@ import { writeSidecarProvenance } from '../provenance.mjs';
 import { insertRowFiltered, newNodeId,
   outputText, slugOf, updateRowFiltered } from './base.mjs';
 import { tableExists, firstExisting, tableColumns, TOOL_RESULT_ONLY } from '../readers/base.mjs';
-import { isFile } from '../util.mjs';
+import { canonicalDirPath, cmpPath, isFile } from '../util.mjs';
 import { candidateRoots } from '../roots.mjs';
 import { makeTitleSyncer } from './title-slots.mjs';
 import { insertProjectRow, ensureGlobalProject, GLOBAL_PROJECT } from './project.mjs';
@@ -95,10 +95,14 @@ function ensureProject(db, directory) {
   const dir = String(directory ?? '');
   if (!dir) return ensureGlobalProject(db);
   try {
-    const hit = db.prepare('SELECT id FROM project WHERE worktree = ? ORDER BY time_updated DESC LIMIT 1').get(dir);
+    const want = cmpPath(dir);
+    const cols = tableColumns(db, 'project');
+    const orderBy = cols.includes('time_updated') ? ' ORDER BY time_updated DESC' : '';
+    const rows = db.prepare(`SELECT id, worktree FROM project WHERE worktree IS NOT NULL${orderBy}`).all();
+    const hit = rows.find((r) => cmpPath(r.worktree) === want);
     if (hit?.id) return String(hit.id);
     const id = newNodeId();
-    if (insertProjectRow(db, id, dir)) return id;
+    if (insertProjectRow(db, id, canonicalDirPath(dir) || dir)) return id;
   } catch {
     /* 建不了 project 行（老库/权限）→ 退回 global */
   }

@@ -10,6 +10,9 @@
 //                `` `--${resolvedCwd.replace(/^[/\\]/,"").replace(/[/\\:]/g,"-")}--` ``
 //      - dsh     本机实测 `~/.dsh/sessions/--D-00-demo-app--`（同一 cwd 在 pi 下是 `--D--00-demo-app--`）
 //                → 冒号被**丢弃**，`/ \` 变 `-`。dsh 安装包内未能取到原文，故其余字符按实测保守处理。
+//      - workbuddy 5.12.3 `resources/app.asar` 内 `main/node.js` (`compressWorkspacePathName`)：
+//                `[/\\:]` → `-`、去首尾 `-`、折叠 `-+`；超出 255 UTF-8 字节按码点截到 180 字节 + `-` + `djb2Base36(base)`
+//                （保留原始大小写；Windows NTFS 上历史 c- 与新版 C- 可落入同一物理目录，现网等值校验按 win32 不区分大小写）
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -34,6 +37,26 @@ function claudeOracle(cwd) {
 }
 function piOracle(cwd) {
   return `--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`;
+}
+
+function djb2Base36(s) {
+  const buf = Buffer.from(s, 'utf8');
+  let h = 5381;
+  for (let i = 0; i < buf.length; i++) h = (h * 33 ^ buf[i]) | 0;
+  return (h >>> 0).toString(36);
+}
+function workbuddyOracle(cwd) {
+  const base = cwd.replace(/[/\\:]/g, '-').replace(/^-+/, '').replace(/-+$/, '').replace(/-+/g, '-');
+  if (Buffer.byteLength(base, 'utf8') <= 255) return base;
+  let used = 0;
+  let head = '';
+  for (const ch of base) {
+    const n = Buffer.byteLength(ch, 'utf8');
+    if (used + n > 180) break;
+    used += n;
+    head += ch;
+  }
+  return `${head}-${djb2Base36(base)}`;
 }
 
 // ---- 现网真实目录名反推 ----
@@ -98,31 +121,37 @@ function assertDirNamesMatch(t, root, slug, findCwd, { depth = 1 } = {}) {
   }
   const dirs = fs.readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
   assert.ok(dirs.length > 0, `${root} 下没有任何目录，无从取证`);
+  // Windows NTFS 目录名保持首次创建时的大小写：跨版本/跨端在同一物理目录混写时，
+  // 只在这里按 NTFS 语义忽略大小写，非盘符大小写与精确字符替换由下方各家纯函数 Oracle 严格 === 把关。
+  const sameDir = process.platform === 'win32'
+    ? (a, b) => a.toLowerCase() === b.toLowerCase()
+    : (a, b) => a === b;
   let checked = 0;
   const unmatched = [];
   for (const d of dirs) {
     const full = path.join(root, d);
-    // 我们自己写过的目录不是宿主约定的证据：那是**旧版本照抄源侧 cwd**留下的残留
-    // （源侧盘符大小写与宿主自己记的不一致 → 算出了另一个目录名）。
-    // 这类残留正是本轮要修的东西，不能拿来反推宿主的命名约定。
     if (fs.readdirSync(full).some((n) => n.endsWith('.session-sync.json'))) continue;
-    const cwd = findCwd(full, depth);
-    if (!cwd) continue;
-    checked++;
-    if (slug(cwd) !== d) unmatched.push(`${d}  <=  ${cwd}  我们得到 ${slug(cwd)}`);
+    const raw = findCwd(full, depth);
+    const cwds = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    for (const cwd of cwds) {
+      checked++;
+      const got = slug(cwd);
+      if (!got || !sameDir(got, d)) unmatched.push(`${d}  <=  ${cwd}  我们得到 ${got}`);
+    }
   }
   assert.deepEqual(unmatched, [], `现网目录名与派生结果不等的样本（共取证 ${checked} 个）`);
   assert.ok(checked > 0, `${root} 有 ${dirs.length} 个目录却一条 cwd 都没取到 —— 取证空跑`);
   return checked;
 }
 
-function jsonlCwdInDir(dir) {
+function jsonlCwdsInDir(dir) {
   const files = fs.readdirSync(dir).filter((n) => n.endsWith('.jsonl'));
+  const seen = new Set();
   for (const f of files) {
     const c = firstCwdFromJsonl(path.join(dir, f));
-    if (c) return c;
+    if (c) seen.add(c);
   }
-  return null;
+  return [...seen];
 }
 
 function walkForFile(dir, maxDepth, match) {
@@ -139,7 +168,7 @@ function walkForFile(dir, maxDepth, match) {
 }
 
 test('claude：现网 ~/.claude/projects 目录名逐条反推相等', (t) => {
-  assertDirNamesMatch(t, path.join(home, '.claude', 'projects'), slugForClaude, jsonlCwdInDir);
+  assertDirNamesMatch(t, path.join(home, '.claude', 'projects'), slugForClaude, jsonlCwdsInDir);
 });
 
 test('claude：>200 截断 + Java hashCode(原 cwd) 的 base36 后缀（宿主原文 x0）', () => {
@@ -161,7 +190,7 @@ test('claude：中文/空格/点号一律变成单字符 - 且不折叠、不转
 });
 
 test('pi：现网 ~/.pi/agent/sessions 目录名逐条反推相等', (t) => {
-  assertDirNamesMatch(t, path.join(home, '.pi', 'agent', 'sessions'), slugForPi, jsonlCwdInDir);
+  assertDirNamesMatch(t, path.join(home, '.pi', 'agent', 'sessions'), slugForPi, jsonlCwdsInDir);
 });
 
 test('pi：宿主只替换 / \\ : 三个字符（session-manager.js:293），点/下划线/空格/中文原样保留', () => {
@@ -186,13 +215,33 @@ test('dsh：现网 ~/.dsh/sessions 目录名逐条反推相等', (t) => {
 test('dsh：冒号被丢弃（与 pi 不等价），同一 cwd 两家目录名必须不同', () => {
   const cwd = 'D:\\00-demo-app';
   assert.equal(slugForDsh(cwd), '--D-00-demo-app--', '宿主真实目录名（本机存在）');
+  assert.equal(slugForDsh('d:\\00-demo-app'), '--D-00-demo-app--', '小写盘符必须规范成大写');
   assert.equal(slugForPi(cwd), '--D--00-demo-app--');
   assert.notEqual(slugForDsh(cwd), slugForPi(cwd));
   assert.equal(slugForDsh('C:\\Users\\you\\Documents\\deepseek-harness\\default-workspace'), '--C-Users-you-Documents-deepseek-harness-default-workspace--');
 });
 
-test('workbuddy：现网 ~/.workbuddy/projects slug 逐条反推相等', (t) => {
-  assertDirNamesMatch(t, path.join(home, '.workbuddy', 'projects'), slugForWorkbuddy, jsonlCwdInDir);
+test('workbuddy：现网 ~/.workbuddy/projects 与 .workbuddy-ai/projects 目录名反推等价', (t) => {
+  assertDirNamesMatch(t, path.join(home, '.workbuddy', 'projects'), slugForWorkbuddy, jsonlCwdsInDir);
+  const intl = path.join(home, '.workbuddy-ai', 'projects');
+  if (fs.existsSync(intl)) assertDirNamesMatch(t, intl, slugForWorkbuddy, jsonlCwdsInDir);
+});
+
+test('workbuddy：与宿主 5.12.3 compressWorkspacePathName 原文等价（含大小写保留与 >255B UTF-8 截断）', () => {
+  for (const sample of [
+    'C:\\Users\\you\\WorkBuddy\\2026-12-06-17-07-17',
+    'c:\\Users\\you\\WorkBuddy\\2026-12-04-16-58-03',
+    'd:\\work\\a.b_c\\d e\\中文',
+    '/Users/you/proj/',
+    `D:\\工作目录\\${'a'.repeat(150)}\\${'测'.repeat(50)}`,
+  ]) {
+    assert.equal(slugForWorkbuddy(sample), workbuddyOracle(sample), sample);
+  }
+  assert.equal(slugForWorkbuddy('C:\\Users\\you\\WorkBuddy\\x'), 'C-Users-you-WorkBuddy-x');
+  assert.equal(slugForWorkbuddy('c:\\Users\\you\\WorkBuddy\\x'), 'c-Users-you-WorkBuddy-x');
+  assert.equal(slugForWorkbuddy('d:\\a.b_c\\d e\\中文'), 'd-a.b_c-d e-中文');
+  assert.equal(slugForWorkbuddy('/Users/you/proj/'), 'Users-you-proj');
+  assert.notEqual(slugForWorkbuddy('d:\\a.b_c\\d e\\中文'), slugForClaude('d:\\a.b_c\\d e\\中文'));
 });
 
 test('空 cwd 不得产出宿主不认的 default 目录（改走 requires-cwd）', () => {

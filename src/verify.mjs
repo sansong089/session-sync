@@ -9,7 +9,7 @@
 import { coreItem, normalizeText, sessionFingerprints, sessionCoreFingerprints } from './ir.mjs';
 import { compactionInjectionKind } from './text.mjs';
 
-const COMPACTION_TARGETS = new Set(['antigravity', 'codex', 'minimax', 'opencode', 'workbuddy-cn', 'workbuddy-intl']);
+const COMPACTION_TARGETS = new Set(['antigravity', 'codex', 'folder', 'minimax', 'opencode', 'workbuddy-cn', 'workbuddy-intl']);
 
 function userTextRuns(turn, allowLegacyTags = false) {
   const runs = [];

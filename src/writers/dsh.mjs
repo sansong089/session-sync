@@ -9,11 +9,11 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { writeSidecarProvenance } from '../provenance.mjs';
 import { newNodeId, backupIfExists, writeFileAtomic, parseJsonlStrict, unreadableTarget,
-  findExistingByTargetId, relocateByTargetId,
+  findExistingByTargetId, relocateByTargetId, resolveSlugDir,
   resolveFieldPath, outputText,
 } from './base.mjs';
 import { decodeZstdFramesAll } from '../readers/dsh.mjs';
-import { ensureDir, isDir } from '../util.mjs';
+import { canonicalDirPath, ensureDir, isDir } from '../util.mjs';
 import { roleRoots } from '../roots.mjs';
 import { makeTitleSyncer } from './title-slots.mjs';
 
@@ -23,9 +23,9 @@ function sessionsRoot(ctx) {
 
 // DSH 实测（~/.dsh/sessions/--D-00-demo-app--）：冒号被**丢弃**，/ 与 \ 变成 -。
 // 与 Pi 只差在冒号（同一 cwd 下 pi 是 --D--00-demo-app--），所以两家不能共用一个函数。
-// 其余字符本机无带 . / _ / 空格的现网样本可取证，按实测保守只动这三类。
+// 与 Pi / Claude 同口径先走 canonicalDirPath(upper)，写前经 resolveSlugDir 复用既有目录。
 function slugForDsh(cwd) {
-  const c = String(cwd ?? '').trim();
+  const c = canonicalDirPath(cwd, { driveCase: 'upper' });
   if (!c) return null;
   return `--${c.replace(/:/g, '').replace(/[/\\]/g, '-')}--`;
 }
@@ -236,14 +236,14 @@ export const dshWriter = {
     const slug = slugForDsh(session.cwd);
     if (!root || !slug) return null;
     const found = findExistingByTargetId(root, targetId);
-    return path.join(found ? path.dirname(found) : path.join(root, slug), String(targetId));
+    return path.join(found ? path.dirname(found) : resolveSlugDir(root, slug, { create: false }), String(targetId));
   },
 
   relocate(ctx, { targetId, directory }) {
     const root = sessionsRoot(ctx);
     const slug = slugForDsh(directory);
     if (!root || !slug) return { ok: false, warnings: ['cwd-required: 空落点无法搬迁 dsh 会话目录'] };
-    const r = relocateByTargetId(root, targetId, path.join(root, slug), { ctx, variant: 'dsh' });
+    const r = relocateByTargetId(root, targetId, resolveSlugDir(root, slug), { ctx, variant: 'dsh' });
     return { ok: true, moved: r.moved, path: r.path, warnings: r.warning ? [r.warning] : [] };
   },
 
@@ -255,7 +255,7 @@ export const dshWriter = {
     if (!dshSlug) return { ok: false, error: 'cwd-required: 空 cwd 不能落进宿主不会列出的 --default-- 目录' };
 
     // dsh 的正文是「会话目录」，换落点要把整个目录搬走（旧目录留着会被宿主列成两条）
-    const slugDir = path.join(root, dshSlug);
+    const slugDir = resolveSlugDir(root, dshSlug);
     const reloc = relocateByTargetId(root, targetId, slugDir, { ctx, variant: 'dsh' });
     if (reloc.moved) warnings.push(reloc.warning);
     const dir = reloc.path ?? path.join(slugDir, String(targetId));

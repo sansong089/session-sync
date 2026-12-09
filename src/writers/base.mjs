@@ -269,10 +269,10 @@ export function relocateByTargetId(rootDir, targetId, newSlugDir, { ctx, variant
  * 宿主是按 cwd 现算目录名的，大小写或分隔符细节不一致就会「写进去但看不见」，
  * 因此必须优先贴合已存在的目录。
  */
-export function resolveSlugDir(parentDir, slug) {
+export function resolveSlugDir(parentDir, slug, { create = true } = {}) {
   const want = String(slug ?? '').trim();
   if (!want) throw new Error('cwd-required: 空 cwd 不能落进宿主不会列出的 default 目录');
-  ensureDir(parentDir);
+  if (create) ensureDir(parentDir);
   let entries = [];
   try {
     entries = fs.readdirSync(parentDir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
@@ -284,7 +284,7 @@ export function resolveSlugDir(parentDir, slug) {
   const ci = entries.find((n) => n.toLowerCase() === lower);
   if (ci) return path.join(parentDir, ci);
   const dir = path.join(parentDir, want);
-  ensureDir(dir);
+  if (create) ensureDir(dir);
   return dir;
 }
 
@@ -295,16 +295,11 @@ export function resolveSlugDir(parentDir, slug) {
 export { outputText } from '../text.mjs';
 
 // ---- 各家 cwd → 项目目录名规则 ----
-// 三家都按「宿主原文 + 现网真实目录名」逐条对齐过（取证与断言见 test/m17-slug-equivalence.test.mjs）。
 // 空 cwd 一律返回 null：宿主永远不会列出 `default` / `--default--` 这种目录（实测 0 命中），
 // 造出来只是把会话藏起来。调用方须走 placement 的 requires-cwd。
 //
-// **三家都先过一遍目录形态归一**（util.mjs 的 canonicalDirPath）：宿主按自己记的 cwd
-// 现算目录名，盘符大小写是**每家自己的约定**（真机实测，见 util.mjs 的注释）：
-// claude / pi 记大写盘符，workbuddy 记小写盘符。不对齐就会算出另一个目录名 ——
-// 写进另一个目录 = 侧栏两个同名项目。
-// 另外 `resolveSlugDir` 还会优先复用**盘上已有**的同名目录（忽略大小写），
-// 那是宿主已经开过这个项目时的兜底。
+// 所有目录型 writer 一律再经过上面的 `resolveSlugDir` 优先复用盘上已有同名目录（忽略大小写），
+// 消除跨端（IDE 小写 vs CLI 大写）与跨版本在 Windows NTFS 留下的历史大小写混写差异。
 
 // Claude Code 原文 x0(e)：每个非字母数字 → '-'（不折叠、不转小写）；
 // 超过 200 时截断并挂上 Math.abs(Java hashCode(原 cwd)).toString(36)
@@ -325,12 +320,49 @@ export function slugForClaude(cwd) {
   return `${t.slice(0, CLAUDE_MAX)}-${javaHashBase36(c)}`;
 }
 
-// WorkBuddy：仅 : \ / → "-"，折叠重复；点、下划线、空格原样保留
+// 腾讯系公共路径压缩（WorkBuddy `compressWorkspacePathName` / CodeBuddy `PathUtils.compressPath`）：
+// [/\\:] → '-'，去首尾 '-'，折叠 '-+'；超过 255 UTF-8 字节按码点截到 180 字节 + '-' + djb2Base36(base)
+const WORKSPACE_SLUG_MAX = 255;
+const WORKSPACE_SLUG_TRUNC = 180;
+
+function djb2Base36(input) {
+  const buf = Buffer.from(input, 'utf8');
+  let hash = 5381;
+  for (const b of buf) hash = ((33 * hash) ^ b) >>> 0;
+  return hash.toString(36);
+}
+
+function truncateUtf8(input, limit) {
+  let used = 0;
+  let out = '';
+  for (const ch of input) {
+    const n = Buffer.byteLength(ch, 'utf8');
+    if (used + n > limit) break;
+    used += n;
+    out += ch;
+  }
+  return out;
+}
+
+export function compressWorkspaceSlug(input) {
+  const raw = String(input ?? '').trim();
+  if (!raw) return null;
+  const base = raw
+    .replace(/[/\\:]/g, '-')
+    .replace(/^-+/, '')
+    .replace(/-+$/, '')
+    .replace(/-+/g, '-');
+  if (!base) return null;
+  if (Buffer.byteLength(base, 'utf8') <= WORKSPACE_SLUG_MAX) return base;
+  return `${truncateUtf8(base, WORKSPACE_SLUG_TRUNC)}-${djb2Base36(base)}`;
+}
+
+// WorkBuddy：与 CodeBuddy 共用 compressWorkspacePathName，不强制改写盘符大小写
+// （历史 <=5.12.2 多为 c-、5.12.3+ 为 C-，由 resolveSlugDir 按物理既有目录统一复用）。
 export function slugForWorkbuddy(cwd) {
-  // workbuddy 记自己的 cwd：**小写盘符**（本机 46/47 条实测，与 claude/pi 相反）
-  const c = canonicalDirPath(cwd, { driveCase: 'lower' });
+  const c = canonicalDirPath(cwd, { driveCase: 'asis' });
   if (!c) return null;
-  return c.replace(/[:\\/]/g, '-').replace(/-+/g, '-');
+  return compressWorkspaceSlug(c);
 }
 
 // Pi 原文（dist/core/session-manager.js:293）：

@@ -68,10 +68,11 @@ export function baseNameOf(p) {
  * 各家宿主都按「自己记的 cwd」现算项目键（slug / md5 / 原串），所以落库形态必须
  * 与该宿主记法一致，否则同一个目录会被当成两个项目（侧栏两个同名分组）。
  *
- * 盘符大小写是**每家自己的约定**（本机真机实测，不能全局一刀切）：
- *   - 大写：claude / pi / minimax / dsh —— 都按 `process.cwd()` 记（Windows 只把盘符变大写）
- *   - 小写：workbuddy —— 记自己的 cwd（小写盘符，本机 46/47 条实测）
- *   - 小写：codebuddy-ide —— 记 URI 形态（`d:/...`，本机 368 条实测）
+ * 盘符大小写约定与统一复用规则：
+ *   - 大写：claude / pi / minimax / dsh（默认盘符大写）
+ *   - 原样保留：workbuddy / codebuddy（宿主 `compressWorkspacePathName` 本身不改盘符大小写；
+ *     旧版 WorkBuddy 曾写小写盘符 `c-`，5.12.3+ 新建多为大写 `C-`，由写侧 `resolveSlugDir` 统一复用既有目录）
+ *   - 小写：codebuddy-ide（VS Code URI 形态 `d:/...`，写前仍由 `resolveCodebuddyWorkspaceKey` 先认领已有目录）
  *
  * 其余字母的大小写**不动**（宿主记什么就是什么）；分隔符统一成本机原生形态。
  * **不解析 junction / symlink**：宿主记的是逻辑路径（cwd 不解析 junction）。

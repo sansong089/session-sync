@@ -79,6 +79,7 @@ originKey = "<origin.variant>:<origin.sessionId>"
 | codebuddy-ide | hex32 | `sha256(originKey)[:32]`（宿主 conversation id 形态） |
 | qoder×2 | hex20 | `sha256(originKey)[:20]` |
 | cline、roo | 13 位十进制 | `sha256 → BigInt % 9e12 + 1e12`（时间戳形态，宿主按它排序；Roo 的任务 ID 与 Cline 同构） |
+| `folder`（便携文件夹，非宿主变体） | `<variant>--<idPrefix>--<hex8>`（分叉：`--fork-<hex8>`） | 由 `originKey`（分叉用 `branchKey` 前 8 位）确定性派生 `bundleId`；仅作传输载体，**永不**成为 `origin` |
 
 派生只有一处实现 `mintByFamily(variant, key)`（`src/identity.mjs`）：普通导入传 `originKey`，
 分叉传 `originKey + "#fork:" + branchKey`。**形态分流不区分用途** —— 同变体的普通会话与 fork
@@ -89,7 +90,7 @@ originKey = "<origin.variant>:<origin.sessionId>"
 ### 三条不变量
 
 1. **同一原始会话 → 同一目标 ID**：无论从哪条路径到达，`originKey` 相同 ⇒ ID 相同 ⇒ 命中同一会话，天然去重。
-2. **round-trip 收敛**：`origin.variant === 目标变体` 时，目标 ID **直接取原生会话 ID**。所以自己的会话绕一圈导回来，落点就是它自己 ⇒ 一致即 skip 或原地续写，不产生副本。
+2. **round-trip 收敛**：`origin.variant === 目标变体` 时，目标 ID **直接取原生会话 ID**。所以自己的会话绕一圈导回来，落点就是它自己 ⇒ 一致即 skip 或原地续写，不产生副本。导出到文件夹的会话在读回时保持 `variant: 'folder'`（同时 `origin` 保留原宿主），从而避免导入回原宿主时被 `target === sourceSession.variant` 误判为 `round-trip-self` 而跳过增量 `append`（详见 [`folder-sync.md`](folder-sync.md)）。
 3. **fork 确定性（分支坐标）**：`forkId = mintByFamily(目标变体, originKey + "#fork:" + branchKey)`，
    其中 `branchKey = sha256({父基准本地 ID, 分歧点 k, 第 k 轮核心指纹})`（`forkBranchKey`，唯一实现）。
    同一分歧点经不同路径到达 ⇒ 同一个 fork；分支后续增长只换尾巴、不换 `k` 与第 `k` 轮 ⇒ **同一个 fork ID**。

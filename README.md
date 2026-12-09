@@ -19,6 +19,7 @@ WorkBuddy / Qoder / 任意 agent 里畅快的薅这羊毛，会话进行到一�
 | 场景 | 做法 |
 | --- | --- |
 | **额度用尽换工具** | **把旧工具的会话导进新工具，上下文完整接上；一个 agent 的免费额度用完，切到另一个 agent 接着继续** |
+| **跨机迁移 / 文件夹备份** | **导出会话到便携文件夹（`export --to`），再到另一台机器或另一个 agent 从文件夹无损导入（`import --from-dir`）** |
 | 换登账号 | 把某条会话从一个账号挪到另一个账号（`switch-account`） |
 
 ## 快速开始
@@ -149,6 +150,7 @@ ai-session-import switch-account --into codebuddy-ide --id <会话id> --account 
 | [`references/program-spec.md`](references/program-spec.md) | 本程序规格：根定位、标题同步、可写性矩阵、落点策略、并发写入与宿主注入约定 |
 | [`references/environment.md`](references/environment.md) | 运行环境判别规格：六维坐标（含版代）/ 五层信号 / R1–R6 硬规则 / 三终态 / 判据登记表 |
 | [`references/identity.md`](references/identity.md) | 会话身份、去重与分支的判定规则 |
+| [`references/folder-sync.md`](references/folder-sync.md) | 文件夹导出/导入规范（目录结构、Schema、增量分叉与跨机收敛） |
 | [`references/host-onboarding.md`](references/host-onboarding.md) | 新增一个宿主（agent）的取证、接线与验收流程 |
 
 ## 开发与质量

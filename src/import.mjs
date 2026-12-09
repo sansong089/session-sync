@@ -29,6 +29,8 @@ import { ALL_VARIANTS } from './hosts.mjs';
 import { fitTitleFor, normalizeTitle, titleMaxOf } from './titles.mjs';
 import { pendingMinimaxHistory } from './minimax-publication.mjs';
 
+const PLAN_ADAPTERS = new WeakMap();
+
 function sourceKey(variant, id) {
   return variant + '\u0000' + id;
 }
@@ -44,7 +46,7 @@ function pairKey(target, targetId, sourceVariant, sourceId) {
  * 摘要（turns）只用于排序——轮次少不一定是前缀，判定必须读 IR 算核心指纹。
  * 严格前缀 / 完全相同 → 丢弃短副本（provenance/account 是会话属性，并入保留者）；分叉 → 全部保留。
  */
-function dedupeSources(ctx, sources) {
+function dedupeSources(ctx, sources, readSourceFn = (v, id) => readSession(v, ctx, id)) {
   const byOrigin = new Map();
   for (const s of sources) {
     const key = originKeyOf(s);
@@ -62,7 +64,7 @@ function dedupeSources(ctx, sources) {
     const loaded = group.map((s) => {
       let fp = null;
       try {
-        const r = readSession(s.variant, ctx, s.id);
+        const r = readSourceFn(s.variant, s.id);
         if (!s.historyError && r.ok && r.session && !r.session.meta?.historyError) fp = sessionCoreFingerprints(r.session);
       } catch {
         /* 读不出就保留，交给执行期再判 */
@@ -86,14 +88,14 @@ function dedupeSources(ctx, sources) {
   return { list, dropped };
 }
 
-function recoverSourceCompaction(ctx, source, donors) {
+function recoverSourceCompaction(ctx, source, donors, readSourceFn = (v, id) => readSession(v, ctx, id)) {
   if (!donors?.length) return source;
   const turns = source.turns.slice();
   const fp = sessionCoreFingerprints(source);
   const userText = (item) => item.kind === 'message' && item.role === 'user';
   let changed = false;
   for (const donor of donors) {
-    const { session } = readSession(donor.variant, ctx, donor.id);
+    const { session } = readSourceFn(donor.variant, donor.id);
     if (!session || session.meta?.historyError || originKeyOf(session) !== originKeyOf(source) || !isFpPrefix(sessionCoreFingerprints(session), fp)) continue;
     for (const [i, turn] of session.turns.entries()) {
       const from = turn.items.filter(userText);
@@ -153,8 +155,8 @@ function annotatePlacement(place) {
  *   读回目标会话（fork 收敛判定用）。**必须保留 ok**：读失败 ≠ 不存在（见函数内说明）
  */
 // ---- 目标索引：按 id 与 originKey 索引目标会话（plan 与 execute 共用） ----
-function targetIndexFor(variant, ctx) {
-  const r = listSessions(variant, ctx, {});
+function targetIndexFor(variant, ctx, listFn = (v, c) => listSessions(v, c, {})) {
+  const r = listFn(variant, ctx);
   const summaryById = new Map((r.sessions ?? []).map((s) => [String(s.id), s]));
   const byOrigin = new Map();
   for (const s of r.sessions ?? []) {
@@ -230,9 +232,9 @@ function addToIndex(index, summary) {
 }
 
 // fork 决策：分支坐标的定义在 identity.forkBranchKey（那里只有一份实现）
-function forkFrom(target, sourceSession, parentId, baseId, at, reason, sameLineage) {
+function forkFrom(target, sourceSession, parentId, baseId, at, reason, sameLineage, forkIdFn = forkSessionId) {
   const branchKey = forkBranchKey(parentId, at, sourceSession.turns?.[at] ?? null);
-  return { action: 'fork', targetId: String(forkSessionId(target, sourceSession, branchKey)), at, reason: reason ?? null, sameLineage, baseId, parentId: String(parentId), targetSession: null };
+  return { action: 'fork', targetId: String(forkIdFn(target, sourceSession, branchKey)), at, reason: reason ?? null, sameLineage, baseId, parentId: String(parentId), targetSession: null };
 }
 
 /**
@@ -306,8 +308,10 @@ function decideWithoutIdentity(sourceSession, targetSession) {
  * 基础 ID 上坐着不同身份的会话 → fork + identity-mismatch，绝不 append。
  * 身份旁证（来源标记）丢失时：只允许「已经在那儿」的结论，见 decideWithoutIdentity。
  */
-function resolveDecision(target, sourceSession, index, readSessionFn) {
-  const baseId = String(targetSessionId(target, sourceSession));
+function resolveDecision(target, sourceSession, index, readSessionFn, idFns = {}) {
+  const targetIdFn = idFns.targetIdFn ?? targetSessionId;
+  const forkIdFn = idFns.forkIdFn ?? forkSessionId;
+  const baseId = String(targetIdFn(target, sourceSession));
   const originKey = originKeyOf(sourceSession);
   const baseSummary = index?.summaryById?.get(baseId) ?? null;
 
@@ -381,7 +385,7 @@ function resolveDecision(target, sourceSession, index, readSessionFn) {
     // 哪怕内容一模一样，也得把源另导一条新的（m28 钉住的就是这条）。
     if (baseSummary?.archived === true) {
       const d = decideAction(sourceSession, baseSession, false);
-      return { ...forkFrom(target, sourceSession, baseId, baseId, d.at ?? 0, d.reason ?? 'identity-mismatch', false), targetSession: baseSession };
+      return { ...forkFrom(target, sourceSession, baseId, baseId, d.at ?? 0, d.reason ?? 'identity-mismatch', false, forkIdFn), targetSession: baseSession };
     }
     // 身份无据（来源标记被宿主抹掉 / 老版本导入没写标记）时的处置：
     //   **只允许「已经在那儿」的结论**（内容完全一致 → identical；目标是源的超集 → target-ahead），
@@ -406,7 +410,7 @@ function resolveDecision(target, sourceSession, index, readSessionFn) {
       };
     }
     const d = decideAction(sourceSession, baseSession, false);
-    return { ...forkFrom(target, sourceSession, baseId, baseId, d.at ?? 0, d.reason ?? 'identity-mismatch', false), targetSession: baseSession };
+    return { ...forkFrom(target, sourceSession, baseId, baseId, d.at ?? 0, d.reason ?? 'identity-mismatch', false, forkIdFn), targetSession: baseSession };
   }
 
   const evaluated = candidates.map((c) => ({ c, d: decideAction(sourceSession, c.session, true) }));
@@ -440,7 +444,7 @@ function resolveDecision(target, sourceSession, index, readSessionFn) {
 
   const forks = evaluated.filter((x) => x.d.action === 'fork');
   const best = forks.sort((a, b) => b.d.at - a.d.at)[0] ?? evaluated[0];
-  return { ...forkFrom(target, sourceSession, best.c.id, baseId, best.d.at ?? 0, null, true), targetSession: best.c.session };
+  return { ...forkFrom(target, sourceSession, best.c.id, baseId, best.d.at ?? 0, null, true, forkIdFn), targetSession: best.c.session };
 }
 
 /**
@@ -448,16 +452,33 @@ function resolveDecision(target, sourceSession, index, readSessionFn) {
  * @returns {{sources, sourceTotal, targets, pairs, summary, errors}}
  */
 export function planImport(ctx, opts = {}) {
+  const sourceAdapter = opts.sourceAdapter ?? null;
+  const targetAdapter = opts.targetAdapter ?? null;
+  const readSourceFn = (v, id) => (sourceAdapter && v === sourceAdapter.variant ? sourceAdapter.read(ctx, id) : readSession(v, ctx, id));
+  const listSourceFn = (v, listOpts) => (sourceAdapter && v === sourceAdapter.variant ? sourceAdapter.list(ctx, listOpts) : listSessions(v, ctx, listOpts));
+  const targetAdapterFor = (v) => (targetAdapter && v === targetAdapter.variant ? targetAdapter : null);
+  const targetListFn = (v, c) => {
+    const ad = targetAdapterFor(v);
+    return ad ? ad.list(c, {}) : listSessions(v, c, {});
+  };
+  const targetReadFn = (v, id) => {
+    const ad = targetAdapterFor(v);
+    return ad ? ad.read(ctx, id) : readSession(v, ctx, id);
+  };
+
   // --from 省略 = 全部变体（未安装的自然为 0 条）；这是需求要求的缺省行为
-  const from = Array.isArray(opts.from) && opts.from.length > 0 ? opts.from : ALL_VARIANTS.slice();
-  const into = opts.into ?? [];
+  const from = sourceAdapter
+    ? [sourceAdapter.variant]
+    : (Array.isArray(opts.from) && opts.from.length > 0 ? opts.from : ALL_VARIANTS.slice());
+  const into = targetAdapter ? [targetAdapter.variant] : (opts.into ?? []);
   const errors = [];
   const conflicts = [];
+  const originFilter = Array.isArray(opts.originFilter) && opts.originFilter.length > 0 ? new Set(opts.originFilter) : null;
 
   // ---- 1. 收集源会话 ----
   const sources = [];
   for (const v of from) {
-    const r = listSessions(v, ctx, {
+    const r = listSourceFn(v, {
       since: opts.since,
       until: opts.until,
       project: opts.project,
@@ -466,7 +487,14 @@ export function planImport(ctx, opts = {}) {
     if (!r.ok) errors.push({ variant: v, phase: 'list-source', error: r.error });
     if (r.available === false) errors.push({ variant: v, phase: 'list-source', error: 'not-installed' });
     for (const c of r.conflicts ?? []) conflicts.push({ ...c, from: 'source' });
-    for (const s of r.sessions) sources.push({ ...s, variant: v });
+    for (const e of r.errors ?? []) errors.push({ variant: v, phase: 'list-source', error: e.error, file: e.file });
+    for (const s of r.sessions) {
+      if (originFilter) {
+        const origVar = s.provenance?.origin?.variant ?? s.sourceVariant ?? s.variant;
+        if (!originFilter.has(origVar)) continue;
+      }
+      sources.push({ ...s, variant: v });
+    }
   }
   // 正文加密/降级的会话（qoder 旧代 local.db 这类）只能读元数据：导过去只会写出「内容加密」占位说明，
   // 看起来像导成功、实际是空壳。默认跳过并单独计数，显式 --include-degraded 才允许。
@@ -479,14 +507,13 @@ export function planImport(ctx, opts = {}) {
   const ranged = opts.since != null || opts.until != null;
   const timed = ranged ? usableSources.filter((s) => Number(s.updatedAt) > 0) : usableSources;
   const timeUnknownSkipped = usableSources.length - timed.length;
-  // D1：归档的会话一律不导（无开关）。reader 仍会列出它们，所以 sourceTotal
-  //     与「目标已存在」判定都还看得见归档区，不会把已归档的同一条再新建一遍。
+  // D1：归档的会话默认不导；export 可显式传 includeArchived=true 一并备份。
   //     必须先滤再去重：源侧去重是按内容比「谁覆盖谁」，归档副本往往更长（用户是在归档里继续写的），
   //     让它参加比对就会把活跃那份挤掉 —— 结果这条会话谁都不导，还不报错。
-  const archivedSkipped = timed.filter((s) => s.archived === true).length;
-  const activeSources = timed.filter((s) => s.archived !== true);
+  const archivedSkipped = opts.includeArchived ? 0 : timed.filter((s) => s.archived === true).length;
+  const activeSources = opts.includeArchived ? timed : timed.filter((s) => s.archived !== true);
   // ---- 1.5 源侧去重：同 origin 多副本按内容判定，丢弃被更长副本覆盖的短副本 ----
-  const deduped = dedupeSources(ctx, activeSources);
+  const deduped = dedupeSources(ctx, activeSources, readSourceFn);
   const sourceDuplicates = deduped.dropped;
   const uniqueSources = deduped.list;
   uniqueSources.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -501,7 +528,14 @@ export function planImport(ctx, opts = {}) {
   }
   if (requestedIds.length > 0) {
     const want = new Set(requestedIds.map((id) => idRemap.get(id) ?? id));
-    picked = picked.filter((s) => want.has(String(s.id)));
+    picked = picked.filter((s) => {
+      const sid = String(s.id);
+      if (want.has(sid)) return true;
+      if (sourceAdapter) {
+        return want.has(String(s.sourceId ?? '')) || want.has(String(s.provenance?.origin?.sessionId ?? ''));
+      }
+      return false;
+    });
   }
   // 默认跳过空会话（0 轮且轮次为精确值；采样得到的 0 不可信，不据此丢弃）
   if (!opts.includeEmpty) {
@@ -517,25 +551,44 @@ export function planImport(ctx, opts = {}) {
     }
     picked = [...perVariant.values()].flat();
   }
+  if (targetAdapter?.isBundle && picked.length > 1) {
+    // 同源存在基座与分叉两副本时，基座排在前面先写以占据主 bundleId 槽位
+    const isBase = (s) => !s.provenance?.origin || String(s.id) === String(targetSessionId(s.variant, { variant: s.variant, id: s.id, origin: s.provenance.origin }));
+    const groupOrder = new Map();
+    for (const s of picked) {
+      const ok = originKeyOf(s);
+      if (!groupOrder.has(ok)) groupOrder.set(ok, groupOrder.size);
+    }
+    picked = picked.slice().sort((a, b) => {
+      const ga = groupOrder.get(originKeyOf(a));
+      const gb = groupOrder.get(originKeyOf(b));
+      if (ga !== gb) return ga - gb;
+      return (isBase(b) ? 1 : 0) - (isBase(a) ? 1 : 0);
+    });
+  }
 
   // ---- 2. 每个目标变体只列一次，用于「目标是否已存在 / 同 origin 候选」判定 ----
   const targetIndex = new Map();
   for (const v of into) {
-    const idx = targetIndexFor(v, ctx);
+    const idx = targetIndexFor(v, ctx, targetListFn);
     if (!idx.ok) errors.push({ variant: v, phase: 'list-target', error: 'list-failed' });
     for (const c of idx.conflicts) conflicts.push({ ...c, from: 'target' });
+    for (const e of idx.errors ?? []) errors.push({ variant: v, phase: 'list-target', error: e.error, file: e.file });
     targetIndex.set(v, idx);
   }
 
   // ---- 3. 生成 (源 × 目标) 计划 ----
   const pairs = [];
   const srcIrCache = new Map();
+  const sourceProjectNames = new Map();
   for (const src of picked) {
-    const srcDesc = { variant: src.variant, id: src.id, origin: src.provenance?.origin ?? null };
+    if (src.projectName) sourceProjectNames.set(sourceKey(src.variant, src.id), String(src.projectName));
+    const srcDesc = { variant: src.variant, id: src.id, origin: src.provenance?.origin ?? null, createdAt: src.createdAt, updatedAt: src.updatedAt };
     const originKey = originKeyOf(srcDesc);
     if (src.historyError) errors.push({ variant: src.variant, phase: 'read-source', id: String(src.id), error: src.historyError });
     for (const target of into) {
       const idx = targetIndex.get(target);
+      const tAd = targetAdapterFor(target);
       const baseId = String(targetSessionId(target, srcDesc));
       const base = {
         sourceVariant: src.variant,
@@ -562,7 +615,7 @@ export function planImport(ctx, opts = {}) {
         const cacheKey = `${src.variant}\u0000${src.id}`;
         let srcIr = srcIrCache.get(cacheKey);
         if (srcIr === undefined) {
-          const r = readSession(src.variant, ctx, src.id);
+          const r = readSourceFn(src.variant, src.id);
           srcIr = r.ok && r.session ? r.session : null;
           srcIrCache.set(cacheKey, srcIr);
           if (!srcIr || srcIr.meta?.historyError) {
@@ -574,27 +627,31 @@ export function planImport(ctx, opts = {}) {
         } else if (srcIr.meta?.historyError) {
           decided = { ...base, action: 'error', reason: 'source-history-incomplete', error: srcIr.meta.historyError };
         } else {
-          const d = resolveDecision(target, srcIr, idx, (v, id) => readSession(v, ctx, id));
+          const d = resolveDecision(target, srcIr, idx, targetReadFn);
           const { targetSession, ...rest } = d;
           decided = { ...base, ...rest, targetId: String(d.targetId), targetSummary: idx?.summaryById.get(String(d.targetId)) ?? null };
           decided._dst = targetSession;
         }
       }
-      // 同族双份守卫：这一条若会往目标**新引入**某个 origin，而同族另一版里已经有同一个
-      // origin（派生 id 相同），就中止该条、一个字节都不写 —— 静默留下两份的后果是事后无从判定
-      // 哪份是真的（中英版曾各留一份、行数差 90 倍）。要绕过必须显式点名。
-      if (!opts.allowFamilyDuplicate && (decided.action === 'create' || decided.action === 'fork')) {
-        const dup = familyDuplicateOf(target, srcDesc, ctx);
-        if (dup) Object.assign(decided, { action: 'skip', reason: 'edition-duplicate', executed: false, duplicateOfSibling: dup });
-      }
-      // fork/append 的 targetId 可能与基础 ID 不同，落点目录（generated 桶按 targetId 派生）必须跟着最终 ID 算
-      decided.placement = placementFor({ source: src, target, ctx, opts, action: decided.action, dstSession: decided._dst, targetId: decided.targetId });
-      annotatePlacement(decided.placement);
-      // 写侧采纳门：目标根没被采纳可写（探测档未钉住 / 宿主从没出现过）时预报告知怎么钉。
-      // 挂在 placement 上，dry-run 与 --apply 走同一份结论，不会「预告要写、落盘时另作主张」。
-      if (decided.action !== 'skip' && decided.action !== 'error') {
-        const gate = writeGate(target, ctx);
-        if (!gate.ok) decided.placement.writeGate = gate;
+      if (tAd?.skipHostGates) {
+        decided.placement = { scope: src.scope ?? 'project', directory: src.cwd || null, source: 'bundle', account: null, warnings: [] };
+      } else {
+        // 同族双份守卫：这一条若会往目标**新引入**某个 origin，而同族另一版里已经有同一个
+        // origin（派生 id 相同），就中止该条、一个字节都不写 —— 静默留下两份的后果是事后无从判定
+        // 哪份是真的（中英版曾各留一份、行数差 90 倍）。要绕过必须显式点名。
+        if (!opts.allowFamilyDuplicate && (decided.action === 'create' || decided.action === 'fork')) {
+          const dup = familyDuplicateOf(target, srcDesc, ctx);
+          if (dup) Object.assign(decided, { action: 'skip', reason: 'edition-duplicate', executed: false, duplicateOfSibling: dup });
+        }
+        // fork/append 的 targetId 可能与基础 ID 不同，落点目录（generated 桶按 targetId 派生）必须跟着最终 ID 算
+        decided.placement = placementFor({ source: src, target, ctx, opts, action: decided.action, dstSession: decided._dst, targetId: decided.targetId });
+        annotatePlacement(decided.placement);
+        // 写侧采纳门：目标根没被采纳可写（探测档未钉住 / 宿主从没出现过）时预报告知怎么钉。
+        // 挂在 placement 上，dry-run 与 --apply 走同一份结论，不会「预告要写、落盘时另作主张」。
+        if (decided.action !== 'skip' && decided.action !== 'error') {
+          const gate = writeGate(target, ctx);
+          if (!gate.ok) decided.placement.writeGate = gate;
+        }
       }
       delete decided._dst;
       pairs.push(decided);
@@ -629,10 +686,15 @@ export function planImport(ctx, opts = {}) {
   for (const p of pairs) summary[p.action] = (summary[p.action] ?? 0) + 1;
 
   // 用户点名要的 id 里，最后没产出任何 pair 的就是「缺失」（归档 / 空会话 / 被 limit 截掉 / 根本不存在）
-  const pairSourceIds = new Set(pairs.map((p) => String(p.sourceId)));
-  const missingIds = requestedIds.filter((id) => !pairSourceIds.has(idRemap.get(id) ?? id));
+  const pairSourceKeys = new Set(pairs.map((p) => String(p.sourceId)));
+  const pairAltIds = new Set(picked.flatMap((s) => [String(s.id), s.sourceId != null ? String(s.sourceId) : null, s.provenance?.origin?.sessionId != null ? String(s.provenance.origin.sessionId) : null].filter(Boolean)));
+  const missingIds = requestedIds.filter((id) => {
+    const remapped = idRemap.get(id) ?? id;
+    if (pairSourceKeys.has(remapped)) return false;
+    return !(sourceAdapter && pairAltIds.has(remapped));
+  });
 
-  return {
+  const plan = {
     sources: picked.length,
     sourceTotal: sources.length,
     sourceDuplicates,
@@ -649,6 +711,8 @@ export function planImport(ctx, opts = {}) {
     summary,
     errors,
   };
+  PLAN_ADAPTERS.set(plan, { sourceAdapter, targetAdapter, sourceProjectNames });
+  return plan;
 }
 
 /**
@@ -775,6 +839,20 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
     account: account ?? fromPlan.account ?? null,
     placement: placement ?? fromPlan.placement ?? null,
   };
+  const planAdapters = PLAN_ADAPTERS.get(plan) ?? {};
+  const sourceAdapter = planAdapters.sourceAdapter ?? null;
+  const targetAdapter = planAdapters.targetAdapter ?? null;
+  const sourceProjectNames = planAdapters.sourceProjectNames ?? new Map();
+  const readSourceFn = (v, id) => (sourceAdapter && v === sourceAdapter.variant ? sourceAdapter.read(ctx, id) : readSession(v, ctx, id));
+  const targetAdapterFor = (v) => (targetAdapter && v === targetAdapter.variant ? targetAdapter : null);
+  const targetListFn = (v, c) => {
+    const ad = targetAdapterFor(v);
+    return ad ? ad.list(c, {}) : listSessions(v, c, {});
+  };
+  const targetReadFn = (v, id) => {
+    const ad = targetAdapterFor(v);
+    return ad ? ad.read(ctx, id) : readSession(v, ctx, id);
+  };
   const results = [];
   if (!apply) {
     // dry-run 也要把 requires-cwd / 未钉住的写根标成 skipped，报告才能与 --apply 同一口径列「待用户指定」
@@ -830,7 +908,7 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
   const targetsWithPairs = new Set(plan.pairs.map((p) => p.target));
   for (const t of plan.targets ?? []) {
     if (targetsWithPairs.has(t.variant)) continue;
-    const writer = getWriter(t.variant);
+    const writer = targetAdapterFor(t.variant)?.writer ?? getWriter(t.variant);
     if (!writer?.repair) continue;
     try {
       const r = writer.repair(ctx, { account: opts.account ?? null });
@@ -842,12 +920,14 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
   }
 
   for (const p of plan.pairs) {
+    const tAd = targetAdapterFor(p.target);
     const recoverable = p.target === 'minimax' && p.reason === 'target-unreadable' && p.error === pendingMinimaxHistory;
-    if (p.action === 'error' && !recoverable) {
+    const forceRecoverBundle = Boolean(force && tAd?.isBundle && p.action === 'error' && p.reason === 'target-unreadable');
+    if (p.action === 'error' && !recoverable && !forceRecoverBundle) {
       results.push({ ...p, executed: false });
       continue;
     }
-    const writer = getWriter(p.target);
+    const writer = tAd?.writer ?? getWriter(p.target);
 
     // D1：目标已归档 → 只当「存在」用。不 append、不 relocate、不改注册表
     if (p.targetSummary?.archived === true) {
@@ -871,7 +951,7 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
     // drift 整份重写正文（review 2026-11-04 的 P0-1：宿主并发追加的轮次被抹掉）。
     let lk = null;
     if (lock) {
-      lk = acquireLock(`target:${p.target}`, { timeoutMs: lockTimeoutMs });
+      lk = acquireLock(tAd?.lockKey ?? `target:${p.target}`, { timeoutMs: lockTimeoutMs });
       if (!lk.ok) {
         if (p.action === 'skip') {
           // 自愈没做成不等于导入失败：正文本来就没变，只是这次没机会搬/改名
@@ -899,17 +979,17 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
       // 拿旧索引会把「该 append」判成「该 create」，留下两份重复会话。
       // 锁没竞争时沿用缓存（同一进程内后续 pair 靠 addToIndex 保持新鲜），避免每条都全库重扫。
       if (lk?.contended) freshIndexes.delete(p.target);
-      if (!freshIndexes.has(p.target)) freshIndexes.set(p.target, targetIndexFor(p.target, ctx));
+      if (!freshIndexes.has(p.target)) freshIndexes.set(p.target, targetIndexFor(p.target, ctx, targetListFn));
       const freshIdx = freshIndexes.get(p.target);
 
       // ---- skip：内容没变，但落点/索引/标题仍可能需要自愈 ----
       // 锁内定位到的摘要优先（plan 期那份可能已经过时：另一个进程刚搬过、刚改过名）
-      if (p.action === 'skip') {
+      if (p.action === 'skip' && !(force && tAd?.isBundle)) {
         const checks = [[p.sourceVariant, p.sourceId, 'source-history-incomplete'], [p.target, p.targetId, 'target-unreadable']];
         let incomplete = false;
         for (const [variant, id, reason] of checks) {
           if (variant !== 'minimax') continue;
-          const { session } = readSession(variant, ctx, id);
+          const { session } = readSourceFn(variant, id);
           if (!session?.meta?.historyError) continue;
           results.push({ ...p, action: 'error', executed: false, ok: false, reason, error: session.meta.historyError });
           incomplete = true;
@@ -921,7 +1001,7 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
         continue;
       }
 
-      const srcRead = readSession(p.sourceVariant, ctx, p.sourceId);
+      const srcRead = readSourceFn(p.sourceVariant, p.sourceId);
       if (!srcRead.ok || !srcRead.session) {
         results.push({ ...p, executed: false, ok: false, error: srcRead.error ?? 'source-not-readable' });
         continue;
@@ -930,15 +1010,23 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
         results.push({ ...p, executed: false, ok: false, reason: 'source-history-incomplete', error: srcRead.session.meta.historyError });
         continue;
       }
-      const sourceSession = recoverSourceCompaction(ctx, srcRead.session, compactionDonors.get(sourceKey(p.sourceVariant, p.sourceId)));
+      const sourceSession = recoverSourceCompaction(ctx, srcRead.session, compactionDonors.get(sourceKey(p.sourceVariant, p.sourceId)), readSourceFn);
+      const srcProjName = sourceProjectNames.get(sourceKey(p.sourceVariant, p.sourceId)) ?? '';
+      if (srcProjName && !sourceSession.projectName) sourceSession.projectName = srcProjName;
 
-      const fresh = resolveDecision(p.target, sourceSession, freshIdx, (v, id) => readSession(v, ctx, id));
+      const fresh = resolveDecision(p.target, sourceSession, freshIdx, targetReadFn);
       const { targetSession: dstSession, ...freshRest } = fresh;
-      if (fresh.action === 'error') {
+      const forceOverwriteBundle = Boolean(
+        force && tAd?.isBundle && (
+          fresh.action === 'skip' ||
+          (fresh.action === 'error' && fresh.reason === 'target-unreadable')
+        ),
+      );
+      if (fresh.action === 'error' && !forceOverwriteBundle) {
         results.push({ ...p, ...freshRest, executed: false, ok: false });
         continue;
       }
-      if (fresh.action === 'skip') {
+      if (fresh.action === 'skip' && !forceOverwriteBundle) {
         // 元数据漂移：源侧只改了标题（内容没变 → 指纹相同 → 判 identical），
         // 目标侧标题却还停在导入那一刻的旧名。skip 本身是对的（正文没变，不该重写），
         // 但标题是元数据，必须单独同步 —— 否则「在源宿主改了名再复跑」永远看不到新名。
@@ -965,42 +1053,52 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
         continue;
       }
       // 重校验可能把 create 变成 append（宿主刚写入了同一会话）
-      const action = fresh.action;
-      const targetId = fresh.targetId;
+      const action = forceOverwriteBundle ? 'create' : fresh.action;
+      const targetId = forceOverwriteBundle ? (fresh.targetId ?? p.targetId) : fresh.targetId;
       const mode = action === 'fork' ? 'fork' : action === 'append' ? 'append' : 'create';
+      const forkMeta = action === 'fork' ? { parentId: fresh.parentId ?? null, at: fresh.at ?? 0, reason: fresh.reason ?? null } : null;
 
-      // 落点以锁内重算为准（fork 会换 targetId，generated 桶的目录是按 targetId 派生的）
-      const place = annotatePlacement(placementFor({ source: sourceSession, target: p.target, ctx, opts, action, dstSession, targetId }));
-      // 原生会话 append 必须保持原生：剥离 provenance；追加行沿用目标既有 cwd/scope/account，不写落点
-      const appendToNative = action === 'append' && dstSession && !dstSession.origin;
-      // provenance 里记下本次落点与「源的原始目录」：迁移过的会话之后既不按新目录猜分类（规则 4），
-      // 也能按原项目名搜到（--project 的 origin-dir 匹配就吃这个字段）
-      const provenance = appendToNative ? null : buildProvenance(sourceSession, undefined, { directory: place.directory, scope: place.scope, from: sourceSession.cwd });
-
-      // D4：宿主结构上没有非项目落点且用户没给 --cwd → 跳过这一条（不是失败），一个文件都不写
-      if (place.source === 'requires-cwd' && !place.directory) {
-        results.push({ ...p, ...freshRest, executed: false, status: 'skipped', reason: 'requires-cwd', hint: place.hint, placement: place });
-        continue;
-      }
-      // 写侧采纳门：与 plan 阶段同一份结论（placementFor 重算后要重新挂门）——探测档根没被
-      // --data-root 点名就不写，宁可跳过也不把正文写进 marker 判出来的目录或宿主从没出现过的位置
-      const gate = place.writeGate ?? writeGate(p.target, ctx);
-      if (!gate.ok) {
-        results.push({ ...p, ...freshRest, executed: false, status: 'skipped', reason: gate.reason ?? 'write-root-unpinned', hint: gate.paste ?? null, placement: place });
-        continue;
-      }
-
-      // placed 副本：writer 全部只读 session.cwd，所以改这一处就等于所有 writer 的落点跟着走。
-      // 原生目标 append 不改落点（用目标现有 cwd/scope/account，那是用户自己的归属）；
-      // 导入目标 append 保持既有语义：落点变化时按新落点搬迁 + 追加。
-      const placedSession = { ...sourceSession, cwd: place.directory, scope: place.scope };
-      if (appendToNative) {
-        if (dstSession.cwd) placedSession.cwd = dstSession.cwd;
-        if (dstSession.scope) placedSession.scope = dstSession.scope;
-        placedSession.account = dstSession.account ?? null;
+      let place;
+      let provenance;
+      let placedSession;
+      if (tAd?.skipHostGates) {
+        place = { scope: sourceSession.scope ?? 'project', directory: sourceSession.cwd || null, source: 'bundle', account: null, warnings: [] };
+        provenance = buildProvenance(sourceSession, undefined, sourceSession.placed ?? null);
+        placedSession = sourceSession;
       } else {
-        // 归属只可能是「显式 --account」；源会话那一行的账号属于来源侧，不带进副本
-        placedSession.account = place.account ?? null;
+        // 落点以锁内重算为准（fork 会换 targetId，generated 桶的目录是按 targetId 派生的）
+        place = annotatePlacement(placementFor({ source: sourceSession, target: p.target, ctx, opts, action, dstSession, targetId }));
+        // 原生会话 append 必须保持原生：剥离 provenance；追加行沿用目标既有 cwd/scope/account，不写落点
+        const appendToNative = action === 'append' && dstSession && !dstSession.origin;
+        // provenance 里记下本次落点与「源的原始目录」：迁移过的会话之后既不按新目录猜分类（规则 4），
+        // 也能按原项目名搜到（--project 的 origin-dir 匹配就吃这个字段）
+        provenance = appendToNative ? null : buildProvenance(sourceSession, undefined, { directory: place.directory, scope: place.scope, from: sourceSession.cwd });
+
+        // D4：宿主结构上没有非项目落点且用户没给 --cwd → 跳过这一条（不是失败），一个文件都不写
+        if (place.source === 'requires-cwd' && !place.directory) {
+          results.push({ ...p, ...freshRest, executed: false, status: 'skipped', reason: 'requires-cwd', hint: place.hint, placement: place });
+          continue;
+        }
+        // 写侧采纳门：与 plan 阶段同一份结论（placementFor 重算后要重新挂门）——探测档根没被
+        // --data-root 点名就不写，宁可跳过也不把正文写进 marker 判出来的目录或宿主从没出现过的位置
+        const gate = place.writeGate ?? writeGate(p.target, ctx);
+        if (!gate.ok) {
+          results.push({ ...p, ...freshRest, executed: false, status: 'skipped', reason: gate.reason ?? 'write-root-unpinned', hint: gate.paste ?? null, placement: place });
+          continue;
+        }
+
+        // placed 副本：writer 全部只读 session.cwd，所以改这一处就等于所有 writer 的落点跟着走。
+        // 原生目标 append 不改落点（用目标现有 cwd/scope/account，那是用户自己的归属）；
+        // 导入目标 append 保持既有语义：落点变化时按新落点搬迁 + 追加。
+        placedSession = { ...sourceSession, cwd: place.directory, scope: place.scope };
+        if (appendToNative) {
+          if (dstSession.cwd) placedSession.cwd = dstSession.cwd;
+          if (dstSession.scope) placedSession.scope = dstSession.scope;
+          placedSession.account = dstSession.account ?? null;
+        } else {
+          // 归属只可能是「显式 --account」；源会话那一行的账号属于来源侧，不带进副本
+          placedSession.account = place.account ?? null;
+        }
       }
 
       let written;
@@ -1012,16 +1110,17 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
           fromTurnIndex: action === 'append' ? fresh.at : 0,
           provenance,
           force,
+          forkMeta,
           account: place.account ?? null,
           scope: place.scope,
-          title: action === 'fork' ? tagTitle(sourceSession.title, provenance) : sourceSession.title,
+          title: action === 'fork' && !tAd?.isBundle ? tagTitle(sourceSession.title, provenance) : sourceSession.title,
         });
       } catch (err) {
-        results.push({ ...p, ...freshRest, executed: true, ok: false, error: String(err?.message ?? err), placement: place });
+        results.push({ ...p, ...freshRest, action, targetId, executed: true, ok: false, error: String(err?.message ?? err), placement: place });
         continue;
       }
       if (!written?.ok) {
-        results.push({ ...p, ...freshRest, executed: true, ok: false, error: written?.error ?? 'write-failed', path: written?.path, hint: written?.hint, placement: place });
+        results.push({ ...p, ...freshRest, action, targetId, executed: true, ok: false, error: written?.error ?? 'write-failed', path: written?.path, hint: written?.hint, placement: place });
         continue;
       }
 
@@ -1058,7 +1157,7 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
       let verify = null;
       try {
         verify = verifyImported({
-          readSession: (variant, id) => readSession(variant, ctx, id).session,
+          readSession: (variant, id) => targetReadFn(variant, id).session,
           variant: p.target,
           sessionId: targetId,
           expectSource: sourceSession,
@@ -1072,6 +1171,8 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
       results.push({
         ...p,
         ...freshRest,
+        action,
+        targetId,
         executed: true,
         ok: true,
         path: written.path,
@@ -1089,6 +1190,7 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
       lk?.release();
     }
   }
+  targetAdapter?.onBatchComplete?.(ctx, plan, results);
   return results;
 }
 
